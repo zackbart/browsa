@@ -1,3 +1,4 @@
+import { LoginStatus } from "./signin.ts";
 import type { ResolveLogin } from "./credentials.ts";
 import { randomUUID } from "node:crypto";
 import type { Page } from "playwright-core";
@@ -15,6 +16,8 @@ const key = z.enum([
   "Backspace", "Delete", "Home", "End", "PageDown", "PageUp", "Space",
 ]);
 const step = z.discriminatedUnion("action", [
+  z.strictObject({ action: z.literal("upload"), ref, name: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,119}$/),
+    data: z.base64().max(43692).refine(value => Buffer.byteLength(value, "base64") <= 32768) }),
   z.strictObject({ action: z.literal("fill"), ref, value: z.string().max(2048) }),
   z.strictObject({ action: z.literal("click"), ref }),
   z.strictObject({ action: z.literal("press"), ref, key }),
@@ -29,7 +32,10 @@ export const runInput = z.strictObject({
   revision: z.int().positive().optional(),
   steps: z.array(step).max(8).optional(),
   navigate: navigateTarget.optional(),
+  tab: z.union([z.enum(["list", "close"]), z.int().positive(), z.strictObject({ open: z.string().max(2048).startsWith("/") })]).optional(),
+  download: z.string().max(2048).startsWith("/").optional(),
   signIn: z.literal(true).optional(),
+  diagnose: z.literal(true).optional(),
   mode: viewMode.optional(),
   find: findQuery.optional(),
   waitFor: z.strictObject({
@@ -40,10 +46,11 @@ export const runInput = z.strictObject({
   }).optional(),
   expect: expectSpec.optional(),
   offset: z.int().nonnegative().optional(),
-}).refine(input => !(input.navigate && input.steps?.length) &&
+}).refine(input => [input.navigate, input.tab, input.download, input.signIn, input.steps].filter(Boolean).length <= 1 &&
   !(input.signIn && (input.navigate || input.steps || input.waitFor || input.expect)));
 
 type Run = z.infer<typeof runInput>;
+export type TabCommand = NonNullable<Run["tab"]>;
 export type Step = z.infer<typeof step>;
 export type Wait = NonNullable<Run["waitFor"]>;
 export type ObserveCheck = {
@@ -147,7 +154,7 @@ export class Tab {
       expect: check?.expect,
     };
     const rendered = this.#view.render(tree, generation, mode, offset, find, meta, signals);
-    if (rendered.outcome) this.#loginEligible = !truncated && !check?.actionError &&
+    this.#loginEligible = !!rendered.outcome && !truncated && !check?.actionError &&
       (rendered.outcome.state === "signed_out" || rendered.outcome.state === "expired") &&
       (!rendered.outcome.httpStatus || rendered.outcome.httpStatus === 401);
     if (rendered.outcome?.verified && rendered.outcome.state !== "expired" && check?.expect?.path === current.pathname &&
@@ -185,10 +192,10 @@ export class Tab {
     };
   }
 
-  async run({ steps = [], navigate, signIn, revision, mode, find, offset, waitFor, expect }: Run, signal: AbortSignal,
+  async run({ steps = [], navigate, signIn, diagnose, tab, download, revision, mode, find, offset, waitFor, expect }: Run, signal: AbortSignal,
     login?: { resolve: ResolveLogin; owner: { profile: string; identity: string } }) {
-    if (!this.trusted && navigate !== "/") return this.#blocked(0);
-    if ((steps.length || navigate || signIn) && revision !== this.#generation) {
+    if (!this.trusted && navigate !== "/" && !tab) return this.#blocked(0);
+    if ((steps.length || navigate || signIn || download || (tab && tab !== "list")) && revision !== this.#generation) {
       return { error: "Actions require the latest revision. Observe again.", completed: 0 };
     }
     if (steps.some(({ ref }) => !this.#view.refs.has(ref))) {
@@ -196,20 +203,44 @@ export class Tab {
     }
     let completed = 0;
     let error: string | undefined;
-    if (signIn) {
+    let tabs: Awaited<ReturnType<BrowsePage["tabs"]>> | undefined;
+    let file: { data: string } | undefined;
+    const status = signIn ? new LoginStatus() : undefined;
+    const diagnostics = () => ({
+      ...(status ? { login: status } : {}),
+      ...((status || diagnose) && this.page instanceof BrowsePage ? { network: this.page.diagnostics() } : {}),
+    });
+    if (status) {
       if (!this.#loginEligible || !login || !(this.page instanceof BrowsePage) || this.#loginAttempted) {
-        return { error: "Sign-in unavailable. Check sign-in state, profile authorization and previous attempts.", completed };
+        status.stage = this.#loginAttempted ? "already_attempted" : !this.#loginEligible ? "not_eligible" : "no_bridge";
+        return { session: this.session, revision: this.#generation, error: "Sign-in unavailable. Check login status.", completed, ...diagnostics() };
       }
       this.invalidate();
-      this.#loginAttempted = true;
       try {
-        const path = await this.page.signIn(login.resolve, login.owner, signal);
+        const path = await this.page.signIn(status, login.resolve, login.owner, signal);
         if (path) {
           completed = 1;
           expect = { signedIn: true, path };
-        } else error = "No approved login or supported form. Do not send credentials.";
+        } else error = status.attempted ? "Sign-in unconfirmed. Do not resubmit." : "Sign-in stopped before filling. Check login status.";
       } catch {
-        error = "Sign-in outcome unknown. Inspect the account page without resubmitting.";
+        error = status.attempted ? "Sign-in outcome unknown. Inspect the account page without resubmitting." : "Sign-in stopped before filling.";
+      } finally {
+        this.#loginAttempted = status.attempted;
+      }
+    } else if (tab || download) {
+      if (!(this.page instanceof BrowsePage)) return { error: "Requires Helium.", completed };
+      try {
+        if (tab) {
+          if (tab !== "list") this.invalidate();
+          tabs = await this.page.tabs(tab, this.#origin);
+        } else if (download) {
+          const url = new URL(download, this.#origin);
+          if (url.origin !== this.#origin || url.username || url.password) throw new Error("Outside profile");
+          file = { data: await this.page.download(url.href) };
+        }
+        completed = tab === "list" ? 0 : 1;
+      } catch {
+        error = tab ? "Tab unavailable. List trusted tabs before continuing." : "Download failed. Use a same-origin path up to 32 KiB without redirects.";
       }
     } else if (navigate) {
       const url = navigate === "back" ? undefined : new URL(navigate, this.#origin);
@@ -245,6 +276,9 @@ export class Tab {
           }
           const locator = this.page.getByRef(target);
           switch (step.action) {
+            case "upload":
+              await locator.setInputFiles({ name: step.name, mimeType: "application/octet-stream", buffer: Buffer.from(step.data, "base64") }, { signal });
+              break;
             case "fill":
               await locator.fill(step.value, { signal });
               break;
@@ -293,10 +327,11 @@ export class Tab {
     try {
       const observed = await this.#observeAfterRun(error ? "full" : mode, error ? 0 : offset, error ? undefined : find, signal, check);
       const finalError = error ?? observed.error;
-      return { ...observed, completed, ...(finalError ? { error: finalError } : {}) };
+      return { ...observed, completed, tabs, file, ...diagnostics(), ...(finalError ? { error: finalError } : {}) };
     } catch {
-      if (!this.trusted) return this.#blocked(completed);
+      if (!this.trusted) return { ...this.#blocked(completed), tabs, ...diagnostics() };
       return {
+        ...diagnostics(), tabs, session: this.session, revision: this.#generation,
         error: "Observation failed. Call run with the same session and no steps before retrying any actions.",
         completed,
         outcome: { state: "uncertain" as const, evidence: ["observation failed"] },

@@ -71,8 +71,11 @@ test("multi-step search, long-page find and in-session navigation efficiency", a
   const findBytes = Buffer.byteLength(JSON.stringify(found));
   assert.match(found.view ?? "", /button Approve/);
 
+  const delta = await client.call("run", { session: opened.session, mode: "changes", find: "#1187" });
+  assert.equal(delta.view, "");
+  t.diagnostic("Unchanged targeted polling: " + Buffer.byteLength(JSON.stringify(delta)) + " bytes");
   const navStart = performance.now();
-  const search = await client.call("run", { session: opened.session, revision: found.revision, navigate: "/search" });
+  const search = await client.call("run", { session: opened.session, revision: delta.revision, navigate: "/search" });
   const navMs = performance.now() - navStart;
   assert.ok(search.view);
 

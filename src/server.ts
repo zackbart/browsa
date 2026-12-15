@@ -29,25 +29,26 @@ function tools(registry: Registry, caller: string) {
     annotations: { readOnlyHint: true },
   }, () => reply(Promise.resolve(registry.allowed(caller))));
   server.registerTool("open", {
-    description: "Start or recover a session on a granted profile. Use resume without a path to attach to your live tab or relaunch an idle profile at your last verified primary path or home. Set expect.path to verify an exact reusable path. Use expect.signedIn to require a sign-out control.",
+    description: "Start or recover a session on a granted profile. Use resume without a path to attach to your live tab or relaunch an idle profile at your last verified primary path or home. Only with resume and without expect, renew:true can submit one host-approved login on a signed-out form. Set expect.path to verify an exact reusable path. Use expect.signedIn to require a sign-out control.",
     inputSchema: z.strictObject({
       profile: profileName.optional(),
       path: z.string().max(2048).startsWith("/").optional(),
       resume: z.boolean().optional(),
+      renew: z.literal(true).optional(),
       mode: viewMode.optional(),
       find: findQuery.optional(),
       expect: expectSpec.optional(),
-    }).refine(input => !(input.resume && input.path)),
-  }, ({ path, resume, profile, mode, find, expect }) => {
+    }).refine(input => !(input.resume && input.path) && (!input.renew || (input.resume && !input.expect))),
+  }, ({ path, resume, renew, profile, mode, find, expect }) => {
     const names = registry.allowed(caller);
     const name = profile ?? (names.length === 1 ? names[0] : undefined);
     const target = name && names.includes(name) && registry.profiles.get(name);
     if (!target) return reply(Promise.resolve({ error: "Choose a granted profile using profiles." }));
     const view = { mode, find, expect };
-    return reply(resume ? target.resume(caller, view) : target.open(caller, path ?? "/", view));
+    return reply(resume ? target.resume(caller, view, renew ? registry.resolveLogin : undefined) : target.open(caller, path ?? "/", view));
   });
   server.registerTool("run", {
-    description: "Observe, navigate same-origin paths or back, or batch fill, click, press, and select actions with the latest revision. Filter long pages with find. Navigation also requires revision. On an approved login form or dialog use signIn:true alone with session and revision once. It checks the account page. Never supply credentials. waitFor matches exact visible or hidden text by default (exact: false for substrings). expect checks signedIn, exact path, text or absent before filtering. Verified primary paths without queries are remembered for resume. Inspect uncertain outcomes before retrying. Full and controls replace refs; changes keeps unchanged refs.",
+    description: "Observe or use the latest revision for each action. Navigate a path or back. Batch fill, click, press, select, upload (name + base64 data). Helium tab accepts list, numeric id, {open: path} or close. Download a same-origin path. Files ≤32 KiB. Use find to filter and changes to retain unchanged refs. waitFor matches exact text by default. expect checks signedIn, path, text or absent before filtering. On an approved form use signIn:true alone once. Never supply credentials. Inspect uncertain writes without replay. diagnose:true returns proxy counts.",
     inputSchema: runInput,
   }, input => reply(owned(input.session)?.run(caller, input, registry.resolveLogin) ?? missing()));
   server.registerTool("close", {

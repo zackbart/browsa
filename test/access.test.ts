@@ -53,8 +53,12 @@ test("proxy refuses private addresses and sites outside the allowlist", async t 
     socket.setTimeout(1500, () => socket.destroy(new Error("Proxy did not reject connection")));
     socket.connect(Number(new URL(proxy.url).port), "127.0.0.1");
     socket.write("CONNECT " + host + ":443 HTTP/1.1\r\nHost: " + host + "\r\n\r\n");
-    for await (const data of socket) assert.fail("Unexpected tunnel response " + data);
+    let response = "";
+    for await (const data of socket) response += data;
+    assert.match(response, /^HTTP\/1.1 403 Forbidden/);
+    assert.ok(!response.includes(host));
   }
+  assert.deepEqual(proxy.diagnostics(), { denied: 1, private: 1, dns: 0, connect: 0 });
 });
 
 test("trusted HTTPS origins and profile grants round-trip independently", async t => {

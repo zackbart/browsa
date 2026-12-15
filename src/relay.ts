@@ -32,7 +32,7 @@ async function stop(child: ChildProcess) {
 }
 
 type Tool = "status" | "tabs" | "navigate" | "emulate" | "snapshot" | "screenshot" |
-  "eval" | "click" | "fill" | "press" | "select" | "type" | "scroll" | "wait_for";
+  "eval" | "upload" | "click" | "fill" | "press" | "select" | "type" | "scroll" | "wait_for";
 
 type Reply = {
   structuredContent?: {
@@ -60,7 +60,7 @@ export async function launchRelay(directory: string, sites: ReadonlySet<string>,
   let proxy: Awaited<ReturnType<typeof siteProxy>> | undefined;
   let closing: Promise<void> | undefined;
   let token: string | undefined;
-  const context = { call, close, isClosed: () => !!closing };
+  const context = { call, close, diagnostics: () => proxy?.diagnostics(), isClosed: () => !!closing };
   async function shutdown() {
     try {
       await Promise.allSettled(children.map(stop));

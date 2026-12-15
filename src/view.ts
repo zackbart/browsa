@@ -123,6 +123,7 @@ function filterRows(all: Row[], mode: ViewMode, find: string | undefined) {
 
 export class View {
   #last: Map<string, { id: string; description: string }> | undefined;
+  #lastFind: string | undefined;
   #lastMeta: PageMeta | undefined;
   #lastOutcome: string | undefined;
   readonly refs = new Map<string, string>();
@@ -156,7 +157,8 @@ export class View {
       page.push({ key, description: row.description, line, id, ref: row.ref });
     }
     const partial = Boolean(offset || nextOffset || find);
-    const previous = mode === "changes" && !partial ? this.#last : undefined;
+    const complete = !offset && !nextOffset;
+    const previous = mode === "changes" && complete && find === this.#lastFind ? this.#last : undefined;
     const lines: string[] = [];
     for (const row of page) {
       const prior = previous?.get(row.key);
@@ -169,7 +171,8 @@ export class View {
     const previousMeta = previous ? this.#lastMeta : undefined;
     const previousOutcome = previous ? this.#lastOutcome : undefined;
     const serializedOutcome = JSON.stringify(outcome);
-    const store = mode !== "controls" && !partial;
+    const store = mode !== "controls" && complete;
+    this.#lastFind = find;
     this.#last = store ? current : undefined;
     this.#lastMeta = store ? meta : undefined;
     this.#lastOutcome = store ? serializedOutcome : undefined;

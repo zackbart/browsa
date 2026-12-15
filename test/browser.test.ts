@@ -325,9 +325,12 @@ test("find locates table rows and controls on long pages without paging", async 
     steps: [{ action: "click", ref: ref(opened.view, "button Approve") }],
   }, true);
 
+  const same = await client.call("run", { session: opened.session, find: "Customer 187 Overdue", mode: "changes" });
+  assert.equal(same.view, "");
+  assert.equal(same.mode, "changes");
   const approved = await client.call("run", {
     session: opened.session,
-    revision: found.revision,
+    revision: same.revision,
     steps: [{ action: "click", ref: ref(found.view!, "button Approve") }],
     find: "#1187",
   });

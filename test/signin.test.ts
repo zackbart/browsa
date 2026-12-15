@@ -56,6 +56,21 @@ test("host requests contain metadata only and cancelled requests cannot deliver 
   await send({ id: first.id, account });
   await send({ id, account: { ...account, username: "next" } });
   assert.equal((await result)?.username, "next");
+  const reading = once(worker, "data");
+  const authorized = bridge.resolve({ ...login, flow: "dialog", renew: true }, signal);
+  const job = JSON.parse(String((await reading)[0]));
+  assert.ok(job.renew);
+  await send({ id: job.id, account: { ...account, flow: "dialog", otpPath: "/verify" } });
+  const approved = await authorized;
+  assert.ok(approved?.getCode);
+  const waiting = once(worker, "data");
+  const firstCode = approved.getCode();
+  const codeJob = JSON.parse(String((await waiting)[0]));
+  assert.deepEqual(codeJob, { ...job, id: codeJob.id, otpPath: "/verify" });
+  assert.notEqual(job.id, codeJob.id);
+  await send({ id: codeJob.id, code: "123456" });
+  assert.equal(await firstCode, "123456");
+  assert.equal(await approved.getCode(), undefined);
 });
 
 test("only an approved same-page POST receives a login and its fields stay blank", async t => {
@@ -148,4 +163,71 @@ test("a dialog uses a separate tab, submits once and closes the tab even on a ti
   assert.equal(attempts, 1);
   assert.equal(closed, true);
   assert.equal(await original.locator("input[type=password]").inputValue(), "");
+});
+
+test("an approved dialog waits for validation and requests one code only at the exact second step", async t => {
+  const browser = await chromium.launch({ headless: false, chromiumSandbox: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const hidden = await browser.newPage();
+  const html = `
+    <button onclick="document.forms[0].hidden=false">Login</button>
+    <form hidden onsubmit="event.preventDefault();history.replaceState(null,'','/verify');this.remove();document.forms[0].hidden=false">
+      <input type="email" autocomplete="username">
+      <input type="password" autocomplete="current-password" onblur="setTimeout(()=>this.form.querySelector('button').disabled=false,400)">
+      <button disabled type="submit">Login</button>
+    </form>
+    <form hidden onsubmit="event.preventDefault();if(this.elements[0].value==='123456')this.remove()">
+      <input autocomplete="one-time-code"><button type="submit">Verify</button>
+    </form>`;
+  for (const target of [page, hidden]) {
+    await target.route("**/*", route => route.fulfill({ contentType: "text/html", body: html }));
+  }
+  await page.goto(url);
+  await page.getByText("Login", { exact: true }).first().click();
+  let closes = 0;
+  let codes = 0;
+  const relay: Pick<Relay, "call"> = { async call(name, args) {
+    if (name === "navigate") {
+      await hidden.goto(url);
+      return { structuredContent: { tab: 2, url }, content: [] };
+    }
+    if (name === "tabs") {
+      closes++;
+      return { content: [] };
+    }
+    if (name === "wait_for") {
+      assert.equal(await hidden.locator(String(args?.selector)).count(), 0);
+      return { content: [] };
+    }
+    assert.equal(name, "eval");
+    const target = args?.tab === 1 ? page : hidden;
+    const value = await target.evaluate("(" + args!.expression + ")(null," + JSON.stringify(args!.arg) + ")");
+    return { structuredContent: { value }, content: [] };
+  } };
+  const attempt = (otpPath: string) => submitLogin(relay, 1, url, async () => ({
+    ...account, flow: "dialog", otpPath, async getCode() {
+      codes++;
+      assert.equal(new URL(hidden.url()).pathname, "/verify");
+      return "123456";
+    },
+  }), owner, new AbortController().signal);
+  assert.equal(await attempt("/wrong"), undefined);
+  assert.equal(codes, 0);
+  assert.equal((await attempt("/verify"))?.pathname, "/account");
+  assert.equal(codes, 1);
+  assert.equal(closes, 2);
+  assert.equal(await page.locator("input[type=password]").inputValue(), "");
+});
+
+test("file transfers reject paths, oversized data and mixed commands", () => {
+  const base = { session: randomUUID(), revision: 1 };
+  const upload = { action: "upload", name: "small.txt", data: "YQ==", ref: "1.2" };
+  assert.ok(runInput.safeParse({ ...base, steps: [upload] }).success);
+  for (const extra of [{ name: "../file" }, { name: "/tmp/key" }, { data: "a".repeat(44000) }, { data: "bad!" }]) {
+    assert.equal(runInput.safeParse({ ...base, steps: [{ ...upload, ...extra }] }).success, false);
+  }
+  for (const extra of [{ download: "file:///key" }, { tab: "list", signIn: true }, { tab: 3, navigate: "/" }]) {
+    assert.equal(runInput.safeParse({ ...base, ...extra }).success, false);
+  }
 });

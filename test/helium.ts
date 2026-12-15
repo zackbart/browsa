@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { Registry } from "../src/registry.ts";
 import { serve } from "../src/server.ts";
 
-type Result = { recovered?: string; outcome?: { verified?: boolean }; session: string; revision: number; view: string; completed: number; error?: string };
+type Result = { tabs?: { current: boolean; id: number; url: string }[]; file?: { data: string }; recovered?: string; outcome?: { verified?: boolean }; session: string; revision: number; view: string; completed: number; error?: string };
 
 test("public sites through Helium, OpenCode Browse and Browsa MCP", async t => {
   assert.equal(process.env.BROWSA_ENGINE, "helium");
@@ -72,4 +72,42 @@ test("public sites through Helium, OpenCode Browse and Browsa MCP", async t => {
     session: form.session, revision: form.revision, steps: [{ action: "select", ref: dropdown, value: "2" }],
   });
   assert.match(selected.view, /option Two selected/);
+
+  const act = (page: Result, command: object, error = false) => call("run", {
+    session: form.session, revision: page.revision, ...command,
+  }, error);
+  const upload = /^(\d+\.\d+) .*?(?:file input|choose file)/im.exec(selected.view)?.[1];
+  assert.ok(upload, selected.view);
+  const attached = await act(selected, { steps: [{ action: "upload", name: "sample.txt", data: "aGVsbG8=", ref: upload }] });
+  assert.equal(attached.completed, 1);
+  const target = "/selenium/web/web-form.html";
+  const read = await act(attached, { download: target });
+  assert.match(Buffer.from(read.file!.data, "base64").toString(), /<form/i);
+  const denied = await act(read, { download: "//example.invalid/file" }, true);
+  assert.equal(denied.file, undefined);
+  const extra = await act(denied, { tab: { open: target + "?private=yes" } });
+  assert.equal(extra.tabs?.length, 2);
+  assert.ok(extra.tabs.every(t => !t.url.includes("?")));
+  const original = extra.tabs.find(t => !t.current)!;
+  const staleRef = await act(extra, { steps: [{ action: "click", ref: dropdown }] }, true);
+  assert.equal(staleRef.completed, 0);
+  const switched = await act(extra, { tab: original.id });
+  assert.match(switched.view, /option Two selected/);
+  const closed = await act(switched, { tab: "close" });
+  assert.equal(closed.tabs?.length, 1);
+  assert.equal(closed.tabs[0]?.current, true);
+
+  const links = await act(closed, { navigate: "/selenium/web/xhtmlTest.html", find: "Open new window" });
+  const popup = /^(\d+\.\d+) link Open new window/m.exec(links.view)?.[1];
+  assert.ok(popup, links.view);
+  const clicked = await act(links, { steps: [{ action: "click", ref: popup }] });
+  let listed = await act(clicked, { tab: "list" });
+  for (let i = 0; i < 8 && listed.tabs?.length !== 2; i++) {
+    await new Promise(done => setTimeout(done, 250));
+    listed = await act(listed, { tab: "list" });
+  }
+  const child = listed.tabs?.find(item => item.url.endsWith("/resultPage.html"));
+  assert.ok(child, JSON.stringify(listed.tabs));
+  const chosen = await act(listed, { tab: child.id });
+  assert.ok(chosen.tabs?.find(item => item.current && item.id === child.id));
 });

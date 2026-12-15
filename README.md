@@ -1,52 +1,49 @@
 # Browsa
 
-Browsa runs dedicated browsers for agents over MCP, directly or through Connecta. Count verified unattended tasks separately from partial, blocked and assisted runs.
-
-**Development only.** Track decisions and proof here. Local checks only. Skip CI, releases and tags.
+Dedicated browsers for agents over MCP. Development only. Track decisions, status and proof here. Local checks only. Skip CI, releases and tags.
 
 ## Progress
 
-- [x] One Linux x86-64 container. Sandboxed, headed [Helium](https://github.com/imputnet/helium-linux) on a virtual display with [OpenCode Browse](https://github.com/anomalyco/browse), persistent profiles and loopback relay. Up to nine active profiles. Playwright Chromium runs the playground and local fixtures.
-- [x] Reconnect without reloading, Connecta fixture, per-call grants, revocation, concurrent Helium profiles and Cloudflare Access deployment.
-- [x] Verified paths per grant, cookie reuse after restart, expiry detection and no automatic write retries.
-- [x] Optional Deadbolt sign-in. Both flows passed in isolated Helium with a simulated vault, one submission and a verified relaunch.
-- [ ] **Next proof** — verify a real account after restart and test revocation with a real Access OAuth client.
+- [x] One Linux x86-64 container runs sandboxed, headed [Helium](https://github.com/imputnet/helium-linux) on a virtual display with [OpenCode Browse](https://github.com/anomalyco/browse). Persistent profiles, up to nine active. Playwright Chromium runs the playground and fixtures.
+- [x] Cloudflare Access deployment, per-call grants, reconnect, verified path recovery, concurrent profiles and human takeover.
+- [x] Local Connecta remote MCP test with a synthetic identity. Grant, write and immediate revocation passed. Live Connecta access remains undecided.
+- [x] Helium public tests passed for TodoMVC add and reopen, Selenium forms, switching tabs, a popup and file transfers.
+- [x] Synthetic sign-in, cookie reuse after restart, opt-in renewal and one-time codes. Count assisted, blocked and uncertain runs separately.
+- [ ] **Next proof** — verify a real account before and after restart. Test revocation with a real Access OAuth client.
 
 ## Use it
 
-The Effect UI dashboard lists profiles. Use **+** to add an HTTPS site and supporting origins. Expand a row for **Access** and browser controls. **Open browser** starts in human control. After **Hand back**, any granted identity can claim a human-started tab. Takeover preserves the agent owner.
+In the Effect UI dashboard use **+** to add an HTTPS site and supporting origins. Expand a row to manage access. **Open browser** starts in human control. After **Hand back**, any granted identity can claim a human-started tab. Takeover preserves the agent owner.
 
 | MCP tool | Behavior |
 | --- | --- |
-| `profiles` | List profiles granted to your identity. |
-| `open` | Pick a profile and optional `path`, `mode`, `find`, `expect`. `resume` without `path` attaches to your live tab or relaunches at your last verified primary path without a query, defaulting to home. |
-| `run` | Observe, navigate same-origin paths or back, or batch up to eight actions with the latest revision. Use `waitFor` and `expect` (exact `path`, `text`, `absent`, `signedIn`). Sign-in requires a sign-out control. |
-| `close` | End the session and keep profile data. |
+| `profiles` | List granted profiles. |
+| `open` | Choose a profile, optional path, mode, find and expect. With resume and no path, attach to the live tab or relaunch at the last verified primary path for this grant, defaulting to home. |
+| `run` | Observe or use the latest revision to navigate a primary-site path, go back, manage tabs, download or batch up to eight actions. Use waitFor and expect to verify results. |
+| `close` | End the session and keep site data. |
 
-After an uncertain action, inspect with no steps. Pause on verification challenges. Recover blocked tabs with `navigate: "/"` and the latest revision. Use `find` to locate controls. [Aside](https://docs.aside.com/help/developers) inspired persistent handles and selective replies.
+In Helium, use `tab` with `list`, a numeric ID, an object with an `open` path, or `close` for the current tab. Trusted popups appear in the list. Switching clears refs. Upload a basename and base64 data to a ref. Download a primary-site path from that origin without redirects. Both support up to 32 KiB per file. Native dialogs remain unsupported.
 
-Views omit URL queries and fragments. Alerts and dialogs come first. `outcome` checks the full snapshot before filtering or paging. Upstream truncation blocks proof of sign-in or absence. Changes mode preserves unchanged refs. Other views replace refs. Pass `nextOffset` as `offset`. Limits are 300 characters per label and 3,200 per page.
+After uncertain writes observe without steps. Pause on verification challenges. Recover blocked tabs by navigating home. Use `diagnose` for cumulative proxy failure counts. No hostnames in these counters.
+
+Views omit URL queries and fragments. Alerts and dialogs come first. Outcome checks the full snapshot before filtering and paging. Sign-in requires a sign-out control. Truncation blocks proof of sign-in or absence. Use `find` to target a row. Changes mode retains unchanged refs for the same complete filter. Other views replace refs. Pass nextOffset as offset. Limits are 300 characters per label and 3,200 per page.
 
 ## Optional sign-in
 
-On the Docker host, run `node scripts/deadbolt.ts /private/rules.json` while Browsa runs. Restart it after container replacement. The private JSON array binds `identity`, `profile`, exact HTTPS `url` without query or fragment, `item` (agents vault short ID), `landing` (a different same-origin path) and `flow` per login. Use `form` for same-page URL-encoded POST or `dialog` for JS login with username and current-password autocomplete in a separate tab.
+Run `node scripts/deadbolt.ts /private/rules.json --watch` on the Docker host. Watch reconnects to the same container after restart. Restart the worker after replacement. Each rule in the private JSON array binds identity, profile, exact HTTPS url without query or fragment, item (agents vault short ID), landing (a different same-origin path) and flow. Use form for same-page URL-encoded POST or dialog for JS login in a separate tab.
 
-Open the login form. Call `run` with only session, revision and `signIn: true` once per session. The host runs Deadbolt without UI and pipes credentials into the container. No vault mount or password arguments. Trust the host, container and site. All grants on the profile share cookies. Removing a rule stops future fills only. Never put secrets in MCP.
+Open the login form and call run with session, revision and signIn. One fill attempt per session. Check login.stage and login.reason on failure. For unattended renewal set renew to true in both the rule and a resume request without expect. This requires an eligible signed-out form. To opt a dialog into one TOTP, set otpPath to the exact same-origin path of the second form with one-time-code autocomplete.
+
+The host pipes credentials into the container without mounting the vault. Never put secrets in MCP. Trust the host, container and site. Removing rules stops future fills only. Grants share cookies and cover every origin in a profile. Profiles share an OS user and display. A proxy limits HTTPS tunnels to approved public IPv4 hosts.
 
 ## Run
 
-Local checks need Linux, Node 24.12+, pinned pnpm, Xvfb, xauth and Chromium dependencies. Run `pnpm install --frozen-lockfile`, `pnpm exec playwright-core install --no-shell chromium` and `pnpm run check` as a non-root user. No Cloudflare account needed.
+Use Linux, Node 24.12+, pinned pnpm, Xvfb, xauth and Chromium dependencies. Run `pnpm install --frozen-lockfile`, `pnpm exec playwright-core install --no-shell chromium` and `pnpm run check` as a non-root user. Public tests use disposable profiles with `docker compose run --rm --no-deps -v "$PWD/test:/app/test:ro" browsa xvfb-run -a node --test test/helium.ts`.
 
-For Docker, create separate Cloudflare Access apps for the operator and MCP ([managed OAuth](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/managed-oauth/)). Set `BROWSA_ACCESS` JSON with `team` (*.cloudflareaccess.com), `owner` (email) and `dashboard`/`mcp` (host and audience). Run `docker compose up -d --build`. Route dashboard to 7318 and MCP to 7317 preserving Host. Clients connect at `/mcp`. Ports default to loopback. Set `BROWSA_BIND` only for a private tunnel.
-
-Run the optional public-site test with `docker compose run --rm --no-deps -v "$PWD/test:/app/test:ro" browsa xvfb-run -a node --test test/helium.ts`. It uses disposable profiles in /tmp.
-
-Browsa verifies [Access assertions](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/application-token/) on both ports. Grant an email or service token client ID. Each needs an Access policy. SQLite remembers verified paths per grant. Sessions expire after 10 minutes idle, 30 under human control. Helium starts fresh alongside existing Chromium data.
-
-Use trusted sites only. Grants cover every origin in a profile. A proxy restricts HTTPS tunnels to approved hosts with public IPv4 addresses. Profiles share a container, OS user and display. Only the bound tab is available to agents and the viewer. Native dialogs, popup workflows and file transfers are unsupported. Uses [Playwright's seccomp profile](https://github.com/microsoft/playwright/blob/v1.65.2/utils/docker/seccomp_profile.json).
+Create separate Access apps for dashboard and MCP ([managed OAuth](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/managed-oauth/)). Set BROWSA_ACCESS JSON with team (*.cloudflareaccess.com), owner (email) and dashboard/mcp (host and audience). Run `docker compose up -d --build`. Route dashboard to 7318 and MCP to 7317 preserving Host. Ports default to loopback. Clients use /mcp. Browsa verifies both assertions. Grant an email or service token client ID with an Access policy. Idle limits are 10 minutes for agents and 30 for humans.
 
 ## Compatibility and performance
 
-Helium read Regal theater listings and showtime controls. One authorized login attempt returned an uncertain outcome. Membership showed no account-only proof. No standing rule was enabled. TodoMVC add and reopen and Selenium dropdown selection passed. Cold Helium starts took about 13–15 seconds including navigation on one Linux server. Keep sessions warm.
+Regal listings worked. During the last authorized attempt Browsa saw a disabled submit button. Membership showed no proof of sign-in before or after restart. No standing rule. Helium started in 1.5 s on one server. Site load varied by over 10 s.
 
-In a Playwright fixture run of `pnpm run bench`, reconnect and observe took 54 ms p95. On 200 rows, `find` took one call (291 bytes) versus six paging calls (21,411 bytes). These figures exclude external sites and model latency.
+In a Playwright fixture run of `pnpm run bench`, reconnect and observe took 51 ms p95. Searching 200 rows took one call (291 bytes), paging took six (21,411 bytes) and unchanged filtered polling took 114 bytes.

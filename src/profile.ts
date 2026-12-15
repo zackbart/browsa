@@ -215,22 +215,30 @@ export class Profile {
     return this.#exclusive(caller, undefined, () => this.#launch(path, view));
   }
 
-  resume(caller: string, view?: ViewOptions) {
+  resume(caller: string, view?: ViewOptions, renew?: ResolveLogin) {
     const session = this.session;
-    if (!session) {
-      return this.#exclusive(caller, undefined, async () => ({
-        ...await this.#launch(this.#recovery.load(caller), view),
-        recovered: "relaunch" as const,
-      }));
-    }
     return this.#exclusive(caller, session, async () => {
-      const result = await this.#active?.tab.run({
+      const signal = this.#controller.signal;
+      const result = session ? await this.#active!.tab.run({
         session,
-        ...(view?.mode ? { mode: view.mode } : {}),
+        ...(view?.mode ? { mode: renew ? "full" as const : view.mode } : {}),
         ...(view?.find ? { find: view.find } : {}),
         ...(view?.expect ? { expect: view.expect } : {}),
-      }, this.#controller.signal);
-      return result && typeof result === "object" ? { ...result, recovered: "live" as const } : result;
+      }, signal) : await this.#launch(this.#recovery.load(caller), view);
+      const recovered = session ? "live" : "relaunch";
+      if (!renew || !("revision" in result) || !result.outcome || !["signed_out", "expired"].includes(result.outcome.state)) {
+        return { ...result, recovered };
+      }
+      const tab = this.#active!.tab;
+      const owner = { profile: basename(this.directory), identity: caller };
+      const resolve: ResolveLogin = (job, signal, refused) => renew({ ...job, renew: true }, signal, refused);
+      this.#signingIn = true;
+      try {
+        const signed = await tab.run({ session: tab.session, revision: result.revision, signIn: true }, signal, { resolve, owner });
+        return { ...signed, recovered };
+      } finally {
+        this.#signingIn = false;
+      }
     });
   }
 
