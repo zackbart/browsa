@@ -1,0 +1,6 @@
+node_modules/
+.env*
+.browsa/
+*.log
+*.tsbuildinfo
+coverage/

@@ -1,0 +1,31 @@
+{
+  "name": "browsa",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.23.0",
+  "scripts": {
+    "start": "node src/main.ts",
+    "check": "pnpm run lint && pnpm run typecheck && knip && pnpm run test",
+    "lint": "node scripts/check.ts && oxlint --deny-warnings",
+    "typecheck": "tsc --noEmit",
+    "test": "xvfb-run -a node --test test/*.test.ts",
+    "bench": "xvfb-run -a node --test test/bench.ts"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "2.5.0",
+    "@types/node": "^24.19.5",
+    "knip": "6.48.0",
+    "oxc-parser": "0.156.0",
+    "oxlint": "1.94.0",
+    "typescript": "7.0.2"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/node": "2.1.2",
+    "@modelcontextprotocol/server": "2.5.0",
+    "playwright-core": "1.65.2",
+    "zod": "4.6.7"
+  },
+  "engines": {
+    "node": ">=24.12"
+  }
+}
