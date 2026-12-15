@@ -127,8 +127,15 @@ export class Tab {
     }
   }
 
+  #blocked(completed: number) {
+    return {
+      session: this.session, revision: this.#generation, completed,
+      error: 'Outside trusted sites. Use navigate: "/" with this revision to return home. Check earlier writes before retrying.',
+    };
+  }
+
   async run({ steps = [], navigate, revision, mode, find, offset, waitFor }: Run, signal: AbortSignal) {
-    if (!this.trusted) return { error: "Blocked page. Ask the operator to return home or close the session.", completed: 0 };
+    if (!this.trusted && navigate !== "/") return this.#blocked(0);
     if ((steps.length || navigate) && revision !== this.#generation) {
       return { error: "Actions require the latest revision. Observe again.", completed: 0 };
     }
@@ -186,7 +193,7 @@ export class Tab {
         error = "Action failed. Inspect the page before retrying.";
       }
     }
-    if (waitFor && !error && !signal.aborted) {
+    if (waitFor && !error && !signal.aborted && this.trusted) {
       const state = waitFor.state ?? "visible";
       try {
         if (this.page instanceof BrowsePage) await this.page.wait(waitFor);
@@ -203,7 +210,8 @@ export class Tab {
     try {
       return { ...await this.#observeAfterRun(error ? "full" : mode, error ? 0 : offset, error ? undefined : find, signal), completed, error };
     } catch {
-      return { error: this.trusted ? "Observation failed. Inspect before retrying any actions." : "Blocked page. Ask the operator to return home or close the session. Check earlier writes.", completed };
+      if (!this.trusted) return this.#blocked(completed);
+      return { error: "Observation failed. Inspect before retrying any actions.", completed };
     }
   }
 }

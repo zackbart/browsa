@@ -14,7 +14,7 @@ export class BrowsePage {
   #outcome(result: { status?: number; challenge?: { status: string; recommendation: string } }) {
     if (result.challenge?.status === "blocked") {
       this.notice = result.challenge.recommendation === "handoff"
-        ? "Site verification required. Ask the operator to take control."
+        ? "Site verification required. Pause this step. Continue independent work and request verification only if essential."
         : "The site refused access. Stop here.";
     } else if (result.status && result.status >= 400) {
       this.notice = "The site returned HTTP " + result.status + ". Check the page before continuing.";

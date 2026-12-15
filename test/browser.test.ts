@@ -384,3 +384,24 @@ test("navigate same-origin paths and back in-session while enforcing origin boun
     steps: [{ action: "click", ref: ref(back.view!, "button Save") }],
   }, true);
 });
+
+test("the agent can recover a stranded tab only at its trusted home with the latest revision", async t => {
+  const f = await fixture(t);
+  const client = await f.client();
+  const { session, view, revision } = await client.call("open", { path: "/links" });
+  assert.ok(session && view);
+  const blocked = await client.call("run", {
+    session, revision, steps: [{ action: "click", ref: ref(view, "link Blank") }],
+  }, true);
+  assert.equal(blocked.session, session);
+  assert.equal(blocked.view, undefined);
+  assert.match(blocked.error ?? "", /return home/);
+  assert.ok(blocked.revision && blocked.revision !== revision);
+  await client.call("run", { session, revision, navigate: "/" }, true);
+  await client.call("run", { session, revision: blocked.revision, navigate: "/next" }, true);
+  await client.call("run", { session, revision: blocked.revision, navigate: "back" }, true);
+  const home = await client.call("run", { session, revision: blocked.revision, navigate: "/" });
+  assert.equal(home.session, session);
+  assert.match(home.view ?? "", /textbox Item/);
+  assert.equal(f.hits(), 0);
+});

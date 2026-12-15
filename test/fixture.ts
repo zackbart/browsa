@@ -141,7 +141,7 @@ export async function fixture(t: TestContext, idleMs?: number) {
       return response.writeHead(302, { location: `http://127.0.0.1:${target.port}/` }).end();
     }
     if (request.url === "/links") {
-      return response.end(`<a href="http://127.0.0.1:${target.port}/">Outside</a><a href="/next" target="_blank">Popup</a>`);
+      return response.end(`<a href="http://127.0.0.1:${target.port}/">Outside</a><a href="/next" target="_blank">Popup</a><a href="about:blank">Blank</a>`);
     }
     if (request.url === "/large") {
       return response.end(Array.from({ length: 1000 }, (_, i) => `<button>Item ${i}</button>`).join(""));

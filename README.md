@@ -1,6 +1,6 @@
 # Browsa
 
-Browsa gives agents dedicated server browsers over MCP, directly or via Connecta. The Effect UI dashboard is for setup, supervision and recovery. No T3 fork needed.
+Browsa gives agents dedicated server browsers over MCP, directly or via Connecta. The goal is to finish nearly every task unattended. Measure verified outcomes per task, counting partial, blocked and human-assisted runs separately. The Effect UI dashboard is for setup and exceptional recovery.
 
 **Development only.** Keep decisions, proof and next steps here. Local checks only. Skip CI, releases and tags.
 
@@ -10,7 +10,7 @@ Browsa gives agents dedicated server browsers over MCP, directly or via Connecta
 - [x] Reconnect without reloading, including through Connecta on a fixture. Verify grants per request and end revoked sessions. Support dashboard takeover, keyboard, pointer, live frames and handback.
 - [x] Verified two concurrent Helium profiles on the same public site, isolation, saved task after relaunch, stale revision rejection, dashboard control and native select through the Docker test below.
 - [x] Standalone deployment with dashboard redirect, MCP OAuth challenge and discovery.
-- [ ] **Next proof** — complete site verification with the operator, confirm signed-in controls after handback and verify revocation through a real Access OAuth client. A visible form or a successful click alone does not prove login.
+- [ ] **Next proof** — reuse an authorized signed-in profile after restart and verify an account-only result without intervention. Then verify revocation through a real Access OAuth client.
 - [ ] Evaluate Deadbolt for pre-authorized fills scoped to a profile, exact site and field. Keep credentials out of agent input, logs, frames and observations. No vault is mounted.
 
 ## Use it
@@ -24,7 +24,7 @@ Start with the reading list. Add a profile with an exact HTTPS origin and any ne
 | `run` | Observe, navigate a same-origin path or back, or batch up to eight fill, click, press and select actions. Writes and navigation require the latest revision. Use `waitFor` for visible or hidden text, with `exact: false` for substrings. |
 | `close` | End the session and keep the profile data. |
 
-Inspect before repeating an interrupted action. On a verification prompt, stop and request human takeover. For dynamic sites, wait for the destination text before acting again. Use `find` to get matching rows and nearby controls. Paste no passwords into MCP.
+Inspect before repeating an interrupted action. If a site requires verification, pause that step and finish independent work. Ask only for the required confirmation when the goal depends on it. For an out-of-scope page, use `navigate: "/"` with the returned revision to recover the same session. For dynamic sites, wait for the destination text before acting again. Use `find` to get matching rows and nearby controls. Paste no passwords into MCP.
 
 Views omit query strings and fragments. Full and controls replace refs. Changes keep unchanged refs, count removals and omit unchanged metadata. Partial views fall back to full. Continue with `nextOffset` as `offset`. Limits are 300 characters per label and 3,200 per page. Large accessibility trees may be truncated upstream. [Aside](https://docs.aside.com/help/developers) inspired persistent handles and selective replies.
 
