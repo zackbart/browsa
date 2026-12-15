@@ -20,4 +20,15 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm exec playwright-core install --with-deps --no-shell chromium
+      - name: Allow Chrome to create its sandbox on Ubuntu
+        run: |
+          chrome=$(node -p "require('playwright-core').chromium.executablePath()")
+          sudo apparmor_parser -r <<EOF
+          abi <abi/4.0>,
+          profile browsa-ci "$chrome" flags=(unconfined) {
+            userns,
+          }
+          EOF
       - run: pnpm run check
+        env:
+          DEBUG: pw:browser
