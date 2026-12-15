@@ -1,3 +1,4 @@
+import type { ResolveLogin } from "./credentials.ts";
 import { randomUUID } from "node:crypto";
 import type { Page } from "playwright-core";
 import { BrowsePage } from "./browse.ts";
@@ -28,6 +29,7 @@ export const runInput = z.strictObject({
   revision: z.int().positive().optional(),
   steps: z.array(step).max(8).optional(),
   navigate: navigateTarget.optional(),
+  signIn: z.literal(true).optional(),
   mode: viewMode.optional(),
   find: findQuery.optional(),
   waitFor: z.strictObject({
@@ -38,7 +40,8 @@ export const runInput = z.strictObject({
   }).optional(),
   expect: expectSpec.optional(),
   offset: z.int().nonnegative().optional(),
-}).refine(input => !(input.navigate && input.steps?.length));
+}).refine(input => !(input.navigate && input.steps?.length) &&
+  !(input.signIn && (input.navigate || input.steps || input.waitFor || input.expect)));
 
 type Run = z.infer<typeof runInput>;
 export type Step = z.infer<typeof step>;
@@ -69,6 +72,8 @@ export class Tab {
   #sites: ReadonlySet<string>;
   #view = new View();
   #notice = "";
+  #loginEligible = false;
+  #loginAttempted = false;
   #onPath: ((path: string) => void) | undefined;
   #lastResponse: { url: string; status: number } | undefined;
 
@@ -113,6 +118,7 @@ export class Tab {
   invalidate() {
     this.#generation++;
     this.#view.reset();
+    this.#loginEligible = false;
   }
 
   async observe(mode: ViewMode = "full", offset = 0, find?: string, signal?: AbortSignal, check?: ObserveCheck) {
@@ -141,6 +147,9 @@ export class Tab {
       expect: check?.expect,
     };
     const rendered = this.#view.render(tree, generation, mode, offset, find, meta, signals);
+    if (rendered.outcome) this.#loginEligible = !truncated && !check?.actionError &&
+      (rendered.outcome.state === "signed_out" || rendered.outcome.state === "expired") &&
+      (!rendered.outcome.httpStatus || rendered.outcome.httpStatus === 401);
     if (rendered.outcome?.verified && rendered.outcome.state !== "expired" && check?.expect?.path === current.pathname &&
         current.origin === this.#origin && !current.search && reusablePath(current.pathname)) {
       this.#onPath?.(current.pathname);
@@ -176,9 +185,10 @@ export class Tab {
     };
   }
 
-  async run({ steps = [], navigate, revision, mode, find, offset, waitFor, expect }: Run, signal: AbortSignal) {
+  async run({ steps = [], navigate, signIn, revision, mode, find, offset, waitFor, expect }: Run, signal: AbortSignal,
+    login?: { resolve: ResolveLogin; owner: { profile: string; identity: string } }) {
     if (!this.trusted && navigate !== "/") return this.#blocked(0);
-    if ((steps.length || navigate) && revision !== this.#generation) {
+    if ((steps.length || navigate || signIn) && revision !== this.#generation) {
       return { error: "Actions require the latest revision. Observe again.", completed: 0 };
     }
     if (steps.some(({ ref }) => !this.#view.refs.has(ref))) {
@@ -186,7 +196,22 @@ export class Tab {
     }
     let completed = 0;
     let error: string | undefined;
-    if (navigate) {
+    if (signIn) {
+      if (!this.#loginEligible || !login || !(this.page instanceof BrowsePage) || this.#loginAttempted) {
+        return { error: "Sign-in unavailable. Check sign-in state, profile authorization and previous attempts.", completed };
+      }
+      this.invalidate();
+      this.#loginAttempted = true;
+      try {
+        const path = await this.page.signIn(login.resolve, login.owner, signal);
+        if (path) {
+          completed = 1;
+          expect = { signedIn: true, path };
+        } else error = "No approved login or supported form. Do not send credentials.";
+      } catch {
+        error = "Sign-in outcome unknown. Inspect the account page without resubmitting.";
+      }
+    } else if (navigate) {
       const url = navigate === "back" ? undefined : new URL(navigate, this.#origin);
       if (url && (url.origin !== this.#origin || url.username || url.password)) {
         return { error: "Path must stay on the profile origin.", completed: 0 };

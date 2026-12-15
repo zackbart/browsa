@@ -62,61 +62,55 @@ const App = Html.component({
       $.evolve({ busy: true, error: "" }).run(Sync.make({ payload })),
   },
   view: (h, m) => {
-    const p = m.data?.profiles.find(item => item.name === m.selected) ?? m.data?.profiles[0];
-    if (!p || !m.data) return h.p.class("loading").children(m.error || "Opening Browsa…");
-    const { name, origin, state, grants } = p;
-    const active = !!p.session;
-    const human = state === "human";
-    const site = origin === "https://workspace.browsa.invalid" ? "Reading list · Local demo" : origin;
+    if (!m.data) return h.p.class("loading").children(m.error || "Opening Browsa…");
+    const p = m.data.profiles.find(item => item.name === m.selected);
+    const name = p?.name ?? "";
+    const active = !!p?.session;
+    const human = p?.state === "human";
     const panel = (value: string) => Message.Panel({ value });
     const action = (label: string, op: string, primary = false) =>
       h.button.class(primary && "primary").disabled(m.busy).on("click", changed({ action: op, name })).children(label);
     const create = m.panel === "create";
-    return h.div.class("layout").children(
-      h.aside.children(
-        h.div.class("brand").children(h.span.class("logo").attr("aria-hidden","true"), "Browsa"),
-        h.div.class("directory").children(h.h2("Profiles"), h.button.class("add").attr("aria-label","New profile").on("click",panel("create")).children("+")),
-        h.nav.attr("aria-label","Profiles").children(m.data.profiles.map(item =>
-          h.button.key(item.name).class("profile", item.name === name && "selected")
-            .on("click",Message.Select({ name: item.name })).children(
-              h.span.class("avatar").children(item.name[0]?.toUpperCase()), h.span.class("name").children(item.name),
-              h.span.class("dot",item.state).attr("title",item.state)))),
-        h.div.class("account").children(h.span.class("dot","agent"), h.span(m.data.owner)),
+    const site = (url: string) => url === "https://workspace.browsa.invalid" ? "Local demo" : new URL(url).host;
+    const statuses: Record<string, string> = { idle: "Idle", starting: "Starting", agent: "Active", human: "You", closing: "Closing" };
+    return h.main.class(active && "wide").children(
+      h.header.children(
+        h.h1.children(h.span.class("logo").attr("aria-hidden","true"), "Browsa"),
+        h.button.class("add").attr("aria-label","New profile").attr("title","New profile").on("click",panel("create")).children("+"),
       ),
-      h.main.children(
-        h.header.children(
-          h.div.children(h.h1(name), h.p.class("byline").children([site, ...p.trusted].join(" · "))),
-          h.div.class("buttons").children(
-            active && action("End session","stop"),
-            active && (human ? action("Hand back","return",true) : action("Take control","take",true)),
-            !active && state === "idle" && action("Open browser","start",true),
+      m.error && !m.panel && h.p.class("error").attr("role","alert").children(m.error),
+      h.nav.attr("aria-label","Profiles").children(m.data.profiles.map(item => {
+        const open = name === item.name;
+        return h.section.key(item.name).children(
+          h.button.class("profile").attr("aria-expanded",open ? "true" : "false")
+            .on("click",Message.Select({ name: open ? "" : item.name })).children(
+              h.span.class("name").children(item.name), h.span.class("site").children(site(item.origin)),
+              h.span.class("status").children(h.i.class(item.state), statuses[item.state]), h.span.class("chevron").attr("aria-hidden","true")),
+          open && p && h.div.class("detail").children(
+            h.div.class("buttons").children(
+              h.button.on("click",panel("access")).children("Access"),
+              active && action("End session","stop"),
+              active && (human ? action("Hand back","return",true) : action("Take control","take",true)),
+              !active && item.state === "idle" && action("Open browser","start",true)),
+            active && item.notice && h.p.attr("role","status").children(item.notice),
+            active && item.blocked
+              ? human ? h.button.on("click",changed({ action: "home", name, control: item.control })).disabled(m.busy).children("Return home")
+                : h.p("Page unavailable. Take control to return home.")
+              : active && h.img.key(item.session).attrs({ id: "screen", alt: "Live browser tab",
+                tabindex: human ? "0" : "-1", "data-profile": name, "data-session": item.session, "data-control": item.control }),
+            active && human && h.p("Click the tab to type. Esc leaves." + (item.owner ? "" : " Any granted agent can claim this tab after handback.")),
           ),
-        ),
-        m.error && !m.panel && h.p.class("error").attr("role","alert").children(m.error),
-        active && p.notice && h.p.class("hint").attr("role","status").children(p.notice),
-        h.section.class("monitor").children(
-          h.div.class("bar").children(h.span.class("dot",state), active ? human ? "You have control" : p.owner || "Ready for agent" : state === "idle" ? "Browser closed" : "Starting browser…",
-            active && h.span.class("resolution").children("1280 × 720")),
-          active && p.blocked
-            ? h.div.class("idle-screen").children(h.h2("Page unavailable"),
-                human ? h.button.on("click",changed({ action: "home", name, control: p.control })).disabled(m.busy).children("Return home")
-                  : h.p("Take control to return to the trusted home page."))
-            : active ? h.div.class("screen").children(h.img.key(p.session).attrs({ id: "screen", alt: "Live browser tab",
-                tabindex: human ? "0" : "-1", "data-profile": name, "data-session": p.session, "data-control": p.control }))
-            : h.div.class("idle-screen").children(h.div.class("illustration").attr("aria-hidden","true").children(h.i(),h.i(),h.i()),
-                h.h2(state === "idle" ? "Ready when you are" : "Opening the tab…"),
-                h.p(state === "idle" ? "Open this profile yourself or let an agent start a session." : "Connecting to Chromium.")),
-        ),
-        active && human && !p.owner && h.p.class("hint").children("After handback, any granted identity can claim this tab."),
-        active && h.p.class("hint").children(human ? "Click inside the tab to type or scroll. Agent actions are paused. Esc leaves the viewer. Idle tabs close after 30 minutes." : "Watching live. Take control to interact with this tab."),
-        h.section.class("permissions").children(
-          h.div.class("row").children(h.h2("MCP access"), h.button.on("click",panel("grant")).disabled(m.busy).children("Grant access")),
-          grants.length === 0 && h.p.class("muted").children("No identities have access to this profile yet."),
-          grants.map(id => h.div.key(id).class("row","grant").children(
-            h.span(id), h.button.class("quiet").attr("aria-label","Revoke " + id).on("click",panel(id)).children("Revoke"))),
-        ),
-      ),
-      m.panel !== "" && h.dialog.modal(true).attr("aria-label",create ? "New profile" : "Profile access")
+        );
+      })),
+      p && m.panel === "access" && h.dialog.modal(true).attr("aria-label","Profile access").on("cancel",panel("")).children(
+        h.h2("Access to " + name),
+        h.p([site(p.origin), ...p.trusted.map(site)].join(", ")),
+        !p.grants.length && h.p("No agents have access."),
+        p.grants.map(id => h.div.key(id).class("grant").children(h.span(id),
+          h.button.attr("aria-label","Revoke " + id).on("click",panel(id)).children("Revoke"))),
+        h.div.class("buttons").children(h.button.on("click",panel("")).children("Done"),
+          h.button.class("primary").on("click",panel("grant")).children("Grant access"))),
+      m.panel !== "" && m.panel !== "access" && h.dialog.modal(true).attr("aria-label",create ? "New profile" : "Profile access")
         .on("cancel",panel("")).children(
           h.form.on("submit", ({ entries }) => changed(create
             ? { action: "create", ...Object.fromEntries(entries), trusted: String(Object.fromEntries(entries).trusted ?? "").trim().split(/[,\s]+/).filter(Boolean) }

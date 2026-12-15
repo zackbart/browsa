@@ -1,3 +1,5 @@
+import { submitLogin } from "./signin.ts";
+import type { ResolveLogin } from "./credentials.ts";
 import { ariaTree } from "./aria.ts";
 import type { Relay } from "./relay.ts";
 import type { Input } from "./profile.ts";
@@ -88,6 +90,16 @@ export class BrowsePage {
     this.httpStatus = undefined;
     this.challenge = undefined;
     if (reply.structuredContent) this.#outcome(reply.structuredContent);
+  }
+
+  async signIn(resolve: ResolveLogin, owner: { profile: string; identity: string }, signal: AbortSignal) {
+    const url = this.#url;
+    if ((await this.#current()).url !== url || this.challenge?.status === "blocked") return;
+    const next = await submitLogin(this.#relay, this.#tab, url, resolve, owner, signal);
+    if (!next) return;
+    signal.throwIfAborted();
+    await this.navigate(next.href);
+    return next.pathname;
   }
 
   async act(step: Step, ref: string) {

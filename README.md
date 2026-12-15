@@ -1,22 +1,20 @@
 # Browsa
 
-Browsa gives agents dedicated server browsers over MCP, directly or via Connecta. The goal is unattended completion. Measure verified outcomes per task, counting partial, blocked and human-assisted runs separately. The Effect UI dashboard is for setup and rare recovery.
+Browsa runs dedicated browsers for agents over MCP, directly or through Connecta. Count verified unattended tasks separately from partial, blocked and assisted runs.
 
-**Development only.** Keep decisions, proof and next steps here. Local checks only. Skip CI, releases and tags.
+**Development only.** Track decisions and proof here. Local checks only. Skip CI, releases and tags.
 
 ## Progress
 
-- [x] One Linux x86-64 container. Real sites use headed [Helium](https://github.com/imputnet/helium-linux) on a virtual display with the [OpenCode Browse extension and relay](https://github.com/anomalyco/browse): sandboxed browser, persistent data dir, temporary pairing, loopback relay, up to nine active profiles. Playground and fixtures use Playwright Chromium.
-- [x] Reconnect without reloading (including Connecta on a fixture), per-request grant checks, revoked session termination, dashboard takeover, live frames and handback.
-- [x] Concurrent Helium profiles, isolation, saved task after relaunch, stale revision rejection, dashboard control and native select via `test/helium.ts`.
-- [x] Standalone deployment with dashboard redirect, MCP OAuth challenge and discovery.
-- [x] Full-tree `outcome` evidence (`signed_in`, `signed_out`, `expired`, `challenge`, `uncertain`), `expect` verification and idle `resume` at the last verified path. Helium reused a synthetic login after restart and detected expiry with one submission. Local tests cover challenges and uncertain writes.
-- [ ] **Next proof** — reuse an authorized real-site signed-in profile after restart and confirm an account-only result unattended, then verify revocation via a real Access OAuth client.
-- [ ] Evaluate Deadbolt for pre-authorized fills scoped to a profile, exact site and field. Keep credentials out of agent input, logs, frames and observations. No vault is mounted.
+- [x] One Linux x86-64 container. Sandboxed, headed [Helium](https://github.com/imputnet/helium-linux) on a virtual display with [OpenCode Browse](https://github.com/anomalyco/browse), persistent profiles and loopback relay. Up to nine active profiles. Playwright Chromium runs the playground and local fixtures.
+- [x] Reconnect without reloading, Connecta fixture, per-call grants, revocation, concurrent Helium profiles and Cloudflare Access deployment.
+- [x] Verified paths per grant, cookie reuse after restart, expiry detection and no automatic write retries.
+- [x] Optional Deadbolt sign-in. Both flows passed in isolated Helium with a simulated vault, one submission and a verified relaunch.
+- [ ] **Next proof** — verify a real account after restart and test revocation with a real Access OAuth client.
 
 ## Use it
 
-Start with the reading list. Add a profile with an exact HTTPS origin and any supporting origins, then grant agent access. **Open browser** starts in human control (click to type, Esc leaves). **Hand back** lets the first granted identity resume a human-started tab. Takeover preserves the owner and requires a fresh observation after handback.
+The Effect UI dashboard lists profiles. Use **+** to add an HTTPS site and supporting origins. Expand a row for **Access** and browser controls. **Open browser** starts in human control. After **Hand back**, any granted identity can claim a human-started tab. Takeover preserves the agent owner.
 
 | MCP tool | Behavior |
 | --- | --- |
@@ -25,9 +23,15 @@ Start with the reading list. Add a profile with an exact HTTPS origin and any su
 | `run` | Observe, navigate same-origin paths or back, or batch up to eight actions with the latest revision. Use `waitFor` and `expect` (exact `path`, `text`, `absent`, `signedIn`). Sign-in requires a sign-out control. |
 | `close` | End the session and keep profile data. |
 
-After an uncertain action, call `run` with `expect` and no steps. On verification challenges, pause that step, finish independent work and escalate only if essential. For an out-of-scope page, recover the session with `navigate: "/"` and the returned revision. Use `find` for matching rows and controls. Paste no passwords into MCP.
+After an uncertain action, inspect with no steps. Pause on verification challenges. Recover blocked tabs with `navigate: "/"` and the latest revision. Use `find` to locate controls. [Aside](https://docs.aside.com/help/developers) inspired persistent handles and selective replies.
 
-Views omit query strings and fragments. Alerts and dialogs appear first. Replies include bounded full-tree `outcome` evidence even outside paged or filtered views. Full and controls replace refs. Changes mode keeps unchanged refs. Page through partial views with `nextOffset` as `offset`. Labels cap at 300 characters, pages at 3,200. Upstream truncation prevents confirming sign-in or absence. [Aside](https://docs.aside.com/help/developers) inspired persistent handles and selective replies.
+Views omit URL queries and fragments. Alerts and dialogs come first. `outcome` checks the full snapshot before filtering or paging. Upstream truncation blocks proof of sign-in or absence. Changes mode preserves unchanged refs. Other views replace refs. Pass `nextOffset` as `offset`. Limits are 300 characters per label and 3,200 per page.
+
+## Optional sign-in
+
+On the Docker host, run `node scripts/deadbolt.ts /private/rules.json` while Browsa runs. Restart it after container replacement. The private JSON array binds `identity`, `profile`, exact HTTPS `url` without query or fragment, `item` (agents vault short ID), `landing` (a different same-origin path) and `flow` per login. Use `form` for same-page URL-encoded POST or `dialog` for JS login with username and current-password autocomplete in a separate tab.
+
+Open the login form. Call `run` with only session, revision and `signIn: true` once per session. The host runs Deadbolt without UI and pipes credentials into the container. No vault mount or password arguments. Trust the host, container and site. All grants on the profile share cookies. Removing a rule stops future fills only. Never put secrets in MCP.
 
 ## Run
 
@@ -43,6 +47,6 @@ Use trusted sites only. Grants cover every origin in a profile. A proxy restrict
 
 ## Compatibility and performance
 
-Helium read Regal theater listings and showtime controls. Account access remains unverified. TodoMVC add and reopen and Selenium dropdown selection passed. Cold Helium starts took about 13–15 seconds including navigation on one Linux server. Keep sessions warm.
+Helium read Regal theater listings and showtime controls. One authorized login attempt returned an uncertain outcome. Membership showed no account-only proof. No standing rule was enabled. TodoMVC add and reopen and Selenium dropdown selection passed. Cold Helium starts took about 13–15 seconds including navigation on one Linux server. Keep sessions warm.
 
 In a Playwright fixture run of `pnpm run bench`, reconnect and observe took 54 ms p95. On 200 rows, `find` took one call (291 bytes) versus six paging calls (21,411 bytes). These figures exclude external sites and model latency.

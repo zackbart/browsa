@@ -32,10 +32,11 @@ async function stop(child: ChildProcess) {
 }
 
 type Tool = "status" | "tabs" | "navigate" | "emulate" | "snapshot" | "screenshot" |
-  "click" | "fill" | "press" | "select" | "type" | "scroll" | "wait_for";
+  "eval" | "click" | "fill" | "press" | "select" | "type" | "scroll" | "wait_for";
 
 type Reply = {
   structuredContent?: {
+    value?: unknown;
     connected?: boolean;
     relay?: { pid: number };
     tab?: number;

@@ -1,3 +1,5 @@
+import { basename } from "node:path";
+import type { ResolveLogin } from "./credentials.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
@@ -56,6 +58,7 @@ export class Profile {
   readonly fixture: boolean;
   readonly sites: ReadonlySet<string>;
   #active: { context: Pick<BrowserContext, "close">; tab: Tab } | undefined;
+  #signingIn = false;
   #pending: Promise<unknown> | undefined;
   #expiry: NodeJS.Timeout | undefined;
   #controller = new AbortController();
@@ -231,8 +234,16 @@ export class Profile {
     });
   }
 
-  run(caller: string, input: z.infer<typeof runInput>) {
-    return this.#exclusive(caller, input.session, async () => this.#active?.tab.run(input, this.#controller.signal));
+  run(caller: string, input: z.infer<typeof runInput>, resolve?: ResolveLogin) {
+    return this.#exclusive(caller, input.session, async () => {
+      const owner = { profile: basename(this.directory), identity: caller };
+      this.#signingIn = !!input.signIn;
+      try {
+        return await this.#active?.tab.run(input, this.#controller.signal, resolve ? { resolve, owner } : undefined);
+      } finally {
+        this.#signingIn = false;
+      }
+    });
   }
 
   close(caller: string, session: string) {
@@ -290,8 +301,12 @@ export class Profile {
 
   async frame(session: string) {
     const page = this.#active?.tab.page;
-    if (!page || this.session !== session || !this.sites.has(new URL(page.url()).origin)) throw new Error("No page");
-    if (page instanceof BrowsePage) return page.frame();
+    if (this.#signingIn || !page || this.session !== session || !this.sites.has(new URL(page.url()).origin)) throw new Error("No page");
+    if (page instanceof BrowsePage) {
+      const frame = await page.frame();
+      if (this.#signingIn || this.session !== session) throw new Error("Frame unavailable");
+      return frame;
+    }
     return page.screenshot({ type: "jpeg", quality: 72, timeout: 2500 });
   }
 

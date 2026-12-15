@@ -1,3 +1,4 @@
+import type { ResolveLogin } from "./credentials.ts";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { Profile, demoOrigin } from "./profile.ts";
@@ -22,6 +23,7 @@ export class Registry {
   readonly root: string;
   readonly idleMs: number;
   readonly demo: boolean;
+  resolveLogin?: ResolveLogin;
 
   constructor(root: string, idleMs: number, demo = false) {
     this.root = root;

@@ -47,9 +47,9 @@ function tools(registry: Registry, caller: string) {
     return reply(resume ? target.resume(caller, view) : target.open(caller, path ?? "/", view));
   });
   server.registerTool("run", {
-    description: "Observe, navigate same-origin paths or back, or batch fill, click, press, and select actions with the latest revision. Filter long pages with find. Navigation also requires revision. waitFor matches exact visible or hidden text by default (exact: false for substrings). expect checks signedIn, exact path, text or absent before filtering. Verified primary paths without queries are remembered for resume. Inspect uncertain outcomes before retrying. Full and controls replace refs; changes keeps unchanged refs.",
+    description: "Observe, navigate same-origin paths or back, or batch fill, click, press, and select actions with the latest revision. Filter long pages with find. Navigation also requires revision. On an approved login form or dialog use signIn:true alone with session and revision once. It checks the account page. Never supply credentials. waitFor matches exact visible or hidden text by default (exact: false for substrings). expect checks signedIn, exact path, text or absent before filtering. Verified primary paths without queries are remembered for resume. Inspect uncertain outcomes before retrying. Full and controls replace refs; changes keeps unchanged refs.",
     inputSchema: runInput,
-  }, input => reply(owned(input.session)?.run(caller, input) ?? missing()));
+  }, input => reply(owned(input.session)?.run(caller, input, registry.resolveLogin) ?? missing()));
   server.registerTool("close", {
     description: "Release the browser. Site data stays in the profile.",
     inputSchema: z.strictObject({ session: z.uuid() }),
