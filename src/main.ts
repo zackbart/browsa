@@ -1,16 +1,22 @@
 import { homedir } from "node:os";
+import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
+import { cloudflare } from "./access.ts";
+import { Registry } from "./registry.ts";
 import { serve } from "./server.ts";
 
-const config = (() => {
-  try {
-    return JSON.parse(process.env.BROWSA_PROFILES ?? "null") as unknown;
-  } catch {
-    throw new Error("Expected JSON in BROWSA_PROFILES.");
-  }
-})();
-delete process.env.BROWSA_PROFILES;
-const server = await serve(config, join(homedir(), ".local/share/browsa"), 7317);
-console.log(`Browsa listening at ${server.url}`);
-process.once("SIGINT", () => void server.stop());
-process.once("SIGTERM", () => void server.stop());
+process.umask(0o077);
+const root = process.env.BROWSA_DATA ?? join(homedir(), ".local/share/browsa");
+const access = cloudflare(JSON.parse(process.env.BROWSA_ACCESS ?? "null"));
+await mkdir(root, { recursive: true, mode: 0o700 });
+const registry = new Registry(root, 600000);
+const server = await serve(registry, access, { mcp: 7317, dashboard: 7318 },
+  process.env.BROWSA_CONTAINER === "1" ? "0.0.0.0" : "127.0.0.1");
+console.log("Browsa is ready");
+
+function shutdown() {
+  setTimeout(() => process.exit(1), 20000).unref();
+  void server.stop().then(() => process.exit(0), () => process.exit(1));
+}
+process.once("SIGINT", shutdown);
+process.once("SIGTERM", shutdown);

@@ -4,24 +4,31 @@
   "type": "module",
   "packageManager": "pnpm@12.23.0",
   "scripts": {
-    "start": "node src/main.ts",
-    "check": "pnpm run lint && pnpm run typecheck && knip && pnpm run test",
+    "start": "pnpm run ui && node src/main.ts",
+    "check": "pnpm run ui && pnpm run lint && pnpm run typecheck && knip && pnpm run test",
     "lint": "node scripts/check.ts && oxlint --deny-warnings",
     "typecheck": "tsc --noEmit",
     "test": "xvfb-run -a node --test test/*.test.ts",
-    "bench": "xvfb-run -a node --test test/bench.ts"
+    "bench": "xvfb-run -a node --test test/bench.ts",
+    "ui": "node scripts/ui.ts"
   },
   "devDependencies": {
+    "@fontsource-variable/plus-jakarta-sans": "5.3.1",
     "@modelcontextprotocol/client": "2.5.0",
     "@types/node": "^24.19.5",
+    "esbuild": "0.28.2",
     "knip": "6.48.0",
     "oxc-parser": "0.156.0",
     "oxlint": "1.94.0",
     "typescript": "7.0.2"
   },
   "dependencies": {
+    "@effect/ui": "https://pkg.pr.new/Effect-TS/ui/@effect/ui@9a74c82",
     "@modelcontextprotocol/node": "2.1.2",
     "@modelcontextprotocol/server": "2.5.0",
+    "effect": "4.1.7",
+    "ipaddr.js": "2.5.0",
+    "jose": "6.3.1",
     "playwright-core": "1.65.2",
     "zod": "4.6.7"
   },

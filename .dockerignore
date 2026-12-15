@@ -1,0 +1,7 @@
+*
+!src/
+!ui/
+!scripts/
+!package.json
+!pnpm-workspace.yaml
+!pnpm-lock.yaml

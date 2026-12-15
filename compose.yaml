@@ -1,0 +1,24 @@
+services:
+  browsa:
+    build: .
+    init: true
+    hostname: browsa
+    stop_grace_period: 25s
+    restart: unless-stopped
+    shm_size: 1gb
+    tmpfs:
+      - /tmp:mode=1777,size=1g
+    cap_drop: [ALL]
+    cap_add: [SYS_CHROOT]
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=./chromium-seccomp.json
+    ports:
+      - "${BROWSA_BIND:-127.0.0.1}:7317:7317"
+      - "${BROWSA_BIND:-127.0.0.1}:7318:7318"
+    volumes:
+      - data:/data
+    environment:
+      BROWSA_ACCESS: "${BROWSA_ACCESS:?Set the Cloudflare Access application settings}"
+volumes:
+  data:

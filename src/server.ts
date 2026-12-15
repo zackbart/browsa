@@ -1,20 +1,13 @@
-import { createHash, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
-import { createServer } from "node:http";
-import { join } from "node:path";
-import { localhostHostValidation, toNodeHandler } from "@modelcontextprotocol/node";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { readFile } from "node:fs/promises";
+import { toNodeHandler } from "@modelcontextprotocol/node";
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { Profile } from "./profile.ts";
+import { type Gate } from "./access.ts";
+import { inputEvent } from "./profile.ts";
+import { type Registry, operation, profileName } from "./registry.ts";
 import { runInput } from "./tab.ts";
-
-const profiles = z.array(z.strictObject({
-  name: z.string().regex(/^[a-z][a-z0-9-]{0,47}$/),
-  origin: z.url({ protocol: /^https?$/ }).refine(value => new URL(value).origin === value),
-  token: z.string().regex(/^[a-zA-Z0-9_-]{32,128}$/),
-})).min(1).refine(entries =>
-  new Set(entries.map(p => p.name)).size === entries.length &&
-  new Set(entries.map(p => p.token)).size === entries.length);
 
 async function reply(operation: Promise<unknown>) {
   const result = await operation.catch(() => ({ error: "Browser unavailable. Check the display, profile and site." }));
@@ -24,59 +17,138 @@ async function reply(operation: Promise<unknown>) {
   };
 }
 
-function tools(profile: Profile) {
+function tools(registry: Registry, caller: string) {
   const server = new McpServer({ name: "browsa", version: "dev" });
+  const owned = (session: string) => registry.allowed(caller).map(name => registry.profiles.get(name))
+    .find(p => p?.session === session && p.owner === caller);
+  const missing = () => Promise.resolve({ error: "Unknown session." });
+  server.registerTool("profiles", {
+    description: "List browser profiles granted to this identity.",
+    inputSchema: z.strictObject({}),
+    annotations: { readOnlyHint: true },
+  }, () => reply(Promise.resolve(registry.allowed(caller))));
   server.registerTool("open", {
-    description: "Open a path on the configured site. Use resume alone to recover a live session and view without navigating.",
+    description: "Start a session on a granted profile. Use resume without a path to recover your live tab.",
     inputSchema: z.strictObject({
+      profile: profileName.optional(),
       path: z.string().max(2048).startsWith("/").optional(),
       resume: z.boolean().optional(),
     }).refine(input => !(input.resume && input.path)),
-  }, ({ path, resume }) => reply(resume ? profile.resume() : profile.open(path ?? "/")));
+  }, ({ path, resume, profile }) => {
+    const names = registry.allowed(caller);
+    const name = profile ?? (names.length === 1 ? names[0] : undefined);
+    const target = name && names.includes(name) && registry.profiles.get(name);
+    if (!target) return reply(Promise.resolve({ error: "Choose a granted profile using profiles." }));
+    return reply(resume ? target.resume(caller) : target.open(caller, path ?? "/"));
+  });
   server.registerTool("run", {
-    description: "Observe or batch actions with the latest revision. Stops on failure. Full and controls replace refs. Changes retains unchanged refs and shows updated rows. Use nextOffset as offset for more.",
+    description: "Observe or batch actions with the latest revision. Wait for exact visible text in the same call with waitFor. Inspect uncertain outcomes before retrying. Full and controls replace refs. Changes keeps unchanged refs. Use nextOffset as offset.",
     inputSchema: runInput,
-  }, input => reply(profile.run(input)));
+  }, input => reply(owned(input.session)?.run(caller, input) ?? missing()));
   server.registerTool("close", {
     description: "Release the browser. Site data stays in the profile.",
     inputSchema: z.strictObject({ session: z.uuid() }),
-  }, ({ session }) => reply(profile.close(session)));
+  }, ({ session }) => reply(owned(session)?.close(caller, session) ?? missing()));
   return server;
 }
 
-function digest(value: string) {
-  return createHash("sha256").update(value).digest();
+const assets = new Map([
+  ["/", ["index.html", "text/html; charset=utf-8"]],
+  ["/app.js", ["app.js", "text/javascript"]],
+  ["/style.css", ["style.css", "text/css"]],
+  ["/font.woff2", ["font.woff2", "font/woff2"]],
+]);
+
+async function body(req: IncomingMessage) {
+  if (req.headers["content-type"] !== "application/json" || req.headers["x-browsa"] !== "operator") throw new Error("Bad request");
+  let text = "";
+  for await (const chunk of req.setEncoding("utf8")) {
+    text += chunk;
+    if (text.length > 8192) throw new Error("Too large");
+  }
+  return JSON.parse(text) as unknown;
 }
 
-export async function serve(config: unknown, root: string, port: number, idleMs = 600_000) {
-  const parsed = profiles.safeParse(config);
-  if (!parsed.success) throw new Error("Invalid BROWSA_PROFILES. Check names, origins and unique tokens.");
-  const routes = parsed.data.map(({ name, token, origin }) => {
-    const profile = new Profile(join(root, name), origin, idleMs);
-    const handler = createMcpHandler(() => tools(profile));
+const input = z.strictObject({ name: profileName, control: z.uuid(), event: inputEvent });
+
+async function dashboard(registry: Registry, owner: string, req: IncomingMessage, res: ServerResponse) {
+  const url = new URL(req.url ?? "/", "http://localhost");
+  if (req.method === "GET") {
+    const asset = assets.get(url.pathname);
+    if (asset) {
+      const file = await readFile(new URL("../dist/" + asset[0], import.meta.url));
+      res.setHeader("Content-Type", asset[1]!);
+      return res.end(file);
+    }
+    if (url.pathname === "/api/frame") {
+      const profile = registry.profiles.get(url.searchParams.get("name") ?? "");
+      if (!profile) return res.writeHead(404).end();
+      const frame = await profile.frame(url.searchParams.get("session") ?? "");
+      res.setHeader("Content-Type", "image/jpeg");
+      return res.end(frame);
+    }
+    if (url.pathname !== "/api/state") return res.writeHead(404).end();
+  } else if (req.method === "POST" && url.pathname === "/api/input") {
+    const { name, control, event } = input.parse(await body(req));
+    const profile = registry.profiles.get(name);
+    if (!profile) return res.writeHead(404).end();
+    await profile.input(control, event);
+    return res.writeHead(204).end();
+  } else if (req.method === "POST" && url.pathname === "/api/change") {
+    await registry.change(operation.parse(await body(req)));
+  } else return res.writeHead(404).end();
+  res.setHeader("Content-Type", "application/json");
+  return res.end(JSON.stringify({ owner, profiles: registry.list(), demo: registry.demo }));
+}
+
+export async function serve(registry: Registry, gate: Gate, ports = { mcp: 0, dashboard: 0 }, bind = "127.0.0.1") {
+  async function route(scope: "dashboard" | "mcp", req: IncomingMessage, res: ServerResponse) {
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("Content-Security-Policy", "default-src 'self'; img-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+    if (scope === "mcp" && req.headers.origin !== undefined) return res.writeHead(403).end();
+    const caller = await gate(req, scope);
+    if (!caller) return res.writeHead(401).end();
+    if (scope === "dashboard") return dashboard(registry, caller, req, res);
+    if (!req.method || req.url !== "/mcp") return res.writeHead(404).end();
+    if (!registry.allowed(caller).length) return res.writeHead(403).end();
+    const handler = createMcpHandler(() => tools(registry, caller));
     const handle = toNodeHandler(handler, { maxRequestBodySize: 65536 });
-    return { key: digest(`Bearer ${token}`), profile, handler, handle };
-  });
-  const validHost = localhostHostValidation();
-  const server = createServer((request, response) => {
-    if (!validHost(request, response)) return;
-    if (request.headers.origin !== undefined) return response.writeHead(403).end();
-    if (!request.method || request.url !== "/mcp") return response.writeHead(404).end();
-    const key = digest(request.headers.authorization ?? "");
-    const route = routes.find(candidate => timingSafeEqual(candidate.key, key));
-    if (!route) return response.writeHead(401, { "WWW-Authenticate": "Bearer" }).end();
-    void route.handle(request as typeof request & { method: string; url: string }, response).catch(() => response.destroy());
-  });
-  server.listen(port, "127.0.0.1");
-  await once(server, "listening");
-  const address = server.address();
-  if (!address || typeof address === "string") throw new Error("Missing TCP address.");
-  return {
-    url: new URL(`http://127.0.0.1:${address.port}/mcp`),
-    async stop() {
+    try {
+      await handle(req as typeof req & { method: string; url: string }, res);
+    } finally {
+      await handler.close();
+    }
+  }
+
+  const servers = new Set<ReturnType<typeof createServer>>();
+  async function listen(scope: "dashboard" | "mcp") {
+    const server = createServer((req, res) => {
+      void route(scope, req, res).catch(error => {
+        if (res.headersSent) return res.destroy();
+        res.writeHead(error instanceof z.ZodError ? 400 : 409).end();
+      });
+    });
+    servers.add(server);
+    server.listen(ports[scope], bind);
+    await once(server, "listening");
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Missing TCP address.");
+    return new URL(`http://127.0.0.1:${address.port}/${scope === "mcp" ? "mcp" : ""}`);
+  }
+  async function stop() {
+    for (const server of servers) {
       server.close();
       server.closeAllConnections();
-      await Promise.all(routes.flatMap(({ handler, profile }) => [handler.close(), profile.stop()]));
-    },
-  };
+    }
+    await registry.stop();
+  }
+  try {
+    return { url: await listen("mcp"), dashboard: await listen("dashboard"), stop };
+  } catch (error) {
+    await stop();
+    throw error;
+  }
 }

@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { type TestContext } from "node:test";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { z } from "zod";
+import { Registry } from "../src/registry.ts";
 import { serve } from "../src/server.ts";
 
 const page = `<!doctype html>
@@ -22,11 +23,14 @@ output.textContent = localStorage.item || "empty";
 let writes = 0;
 function save() {
   localStorage.item = document.querySelector("input").value;
-  output.textContent = localStorage.item + " saved " + ++writes;
+  const message = localStorage.item + " saved " + ++writes;
+  if (localStorage.item === "slow") setTimeout(() => output.textContent = message, 300);
+  else output.textContent = message;
 }
 </script>`;
 
 const result = z.object({
+  notice: z.string().optional(),
   session: z.uuid().optional(),
   view: z.string().optional(),
   mode: z.string().optional(),
@@ -76,6 +80,9 @@ export async function fixture(t: TestContext, idleMs?: number) {
     if (request.url === "/redirect") {
       return response.writeHead(302, { location: `http://127.0.0.1:${target.port}/` }).end();
     }
+    if (request.url === "/links") {
+      return response.end(`<a href="http://127.0.0.1:${target.port}/">Outside</a><a href="/next" target="_blank">Popup</a>`);
+    }
     if (request.url === "/large") {
       response.end(Array.from({ length: 1000 }, (_, i) => `<button>Item ${i}</button>`).join(""));
     } else response.end(request.url === "/next" ? "<h1>Arrived</h1>" : page);
@@ -88,7 +95,18 @@ export async function fixture(t: TestContext, idleMs?: number) {
   const a = randomBytes(32).toString("hex");
   const b = randomBytes(32).toString("hex");
   const root = await mkdtemp(join(tmpdir(), "browsa-test-"));
-  const server = await serve([{ name: "alpha", token: a, origin }, { name: "beta", token: b, origin }], root, 0, idleMs);
+  const registry = new Registry(root, idleMs ?? 600000);
+  registry.attach("alpha", origin, true);
+  registry.attach("beta", origin, true);
+  for (const name of ["alpha", "beta"]) {
+    registry.db.prepare("INSERT INTO profiles VALUES (?, ?)").run(name, origin);
+    await registry.change({ name, action: "grant", identity: name + "@example.test" });
+  }
+  const server = await serve(registry, async req => {
+    if (req.headers.authorization === "Bearer " + a) return "alpha@example.test";
+    if (req.headers.authorization === "Bearer " + b) return "beta@example.test";
+    return;
+  });
   const clients = new Set<Awaited<ReturnType<typeof connect>>>();
   t.after(async () => {
     await Promise.all([...clients].map(client => client.close()));
@@ -98,7 +116,7 @@ export async function fixture(t: TestContext, idleMs?: number) {
     await rm(root, { force: true, recursive: true, maxRetries: 3 });
   });
   return {
-    ...server, a, b, hits: () => hits,
+    ...server, a, b, registry, hits: () => hits,
     async client(token = a) {
       const client = await connect(server.url, token);
       clients.add(client);
