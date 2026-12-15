@@ -405,3 +405,209 @@ test("the agent can recover a stranded tab only at its trusted home with the lat
   assert.match(home.view ?? "", /textbox Item/);
   assert.equal(f.hits(), 0);
 });
+
+test("saved synthetic auth survives relaunch and server restart with off-page verification", async t => {
+  const f = await fixture(t);
+  const client = await f.client();
+  const login = await client.call("open", { path: "/login" });
+  assert.ok(login.session && login.view);
+  assert.equal(login.outcome?.state, "signed_out");
+  const signedIn = await client.call("run", {
+    session: login.session,
+    revision: login.revision,
+    steps: [
+      { action: "fill", ref: ref(login.view, "textbox Email"), value: "synthetic@example.test" },
+      { action: "fill", ref: ref(login.view, "textbox Password"), value: "synthetic-fixture-value" },
+      { action: "click", ref: ref(login.view, "button Log in") },
+    ],
+    expect: { signedIn: true, path: "/account", text: "Member #4821", absent: "Log in" },
+  });
+  assert.equal(signedIn.completed, 3);
+  assert.match(signedIn.url ?? "", /\/account$/);
+  assert.ok(signedIn.nextOffset);
+  assert.doesNotMatch(signedIn.view ?? "", /Member #4821|Sign out/);
+  assert.equal(signedIn.outcome?.state, "signed_in");
+  assert.equal(signedIn.outcome?.verified, true);
+  assert.ok(signedIn.outcome?.evidence?.some(item => item.includes("Sign out")));
+
+  const live = await client.call("open", {
+    resume: true,
+    expect: { signedIn: true, path: "/account", text: "Member #4821" },
+  });
+  assert.equal(live.session, login.session);
+  assert.equal(live.recovered, "live");
+  assert.equal(live.outcome?.verified, true);
+
+  await client.call("close", { session: login.session });
+  await f.restart();
+
+  const afterRestart = await f.client();
+  const recovered = await afterRestart.call("open", {
+    resume: true,
+    expect: { signedIn: true, path: "/account", text: "Member #4821" },
+  });
+  assert.ok(recovered.session && recovered.session !== login.session);
+  assert.equal(recovered.recovered, "relaunch");
+  assert.match(recovered.url ?? "", /\/account$/);
+  assert.ok(recovered.nextOffset);
+  assert.doesNotMatch(recovered.view ?? "", /Member #4821|Sign out/);
+  assert.equal(recovered.outcome?.state, "signed_in");
+  assert.equal(recovered.outcome?.verified, true);
+
+  const beta = await f.client(f.b);
+  const isolated = await beta.call("open", {
+    path: "/account",
+    expect: { signedIn: true, path: "/account" },
+  }, true);
+  assert.equal(isolated.outcome?.state, "expired");
+  assert.equal(isolated.outcome?.verified, false);
+  assert.equal(isolated.outcome?.redirectedFrom, "/account");
+});
+
+test("expired sessions, public login controls and challenges are never mistaken for signed-in success", async t => {
+  const f = await fixture(t);
+  const client = await f.client();
+  const login = await client.call("open", { path: "/login" });
+  assert.ok(login.session && login.view);
+  const signedIn = await client.call("run", {
+    session: login.session,
+    revision: login.revision,
+    steps: [
+      { action: "fill", ref: ref(login.view, "textbox Email"), value: "synthetic@example.test" },
+      { action: "click", ref: ref(login.view, "button Log in") },
+    ],
+    expect: { signedIn: true, path: "/account" },
+  });
+  assert.equal(signedIn.outcome?.verified, true);
+
+  const regalLike = await client.call("run", {
+    session: login.session,
+    revision: signedIn.revision,
+    navigate: "/regal-like",
+    expect: { signedIn: true },
+  }, true);
+  assert.ok(regalLike.nextOffset);
+  assert.equal(regalLike.outcome?.state, "signed_out");
+  assert.equal(regalLike.outcome?.verified, false);
+  assert.ok(regalLike.outcome?.evidence?.some(item => item.includes("Log in")));
+
+  const softExpired = await client.call("run", {
+    session: login.session,
+    revision: regalLike.revision,
+    navigate: "/account?soft=1",
+    expect: { signedIn: true },
+  }, true);
+  assert.ok(softExpired.nextOffset);
+  assert.equal(softExpired.outcome?.state, "expired");
+  assert.equal(softExpired.outcome?.verified, false);
+
+  const challenge = await client.call("run", {
+    session: login.session,
+    revision: softExpired.revision,
+    navigate: "/challenge",
+    expect: { signedIn: true },
+  }, true);
+  assert.equal(challenge.outcome?.state, "challenge");
+  assert.equal(challenge.outcome?.verified, false);
+  assert.ok(challenge.outcome?.evidence?.some(item => /Verify you are human/i.test(item)));
+
+  const backToAccount = await client.call("run", {
+    session: login.session,
+    revision: challenge.revision,
+    navigate: "/account",
+    expect: { signedIn: true, path: "/account" },
+  });
+  assert.equal(backToAccount.outcome?.verified, true);
+
+  f.expireSessions();
+  await client.call("close", { session: login.session });
+  await f.restart();
+
+  const nextClient = await f.client();
+  const expiredAfterRestart = await nextClient.call("open", {
+    resume: true,
+    expect: { signedIn: true, path: "/account" },
+  }, true);
+  assert.equal(expiredAfterRestart.recovered, "relaunch");
+  assert.equal(expiredAfterRestart.outcome?.state, "expired");
+  assert.equal(expiredAfterRestart.outcome?.verified, false);
+  assert.equal(expiredAfterRestart.outcome?.redirectedFrom, "/account");
+  assert.match(expiredAfterRestart.url ?? "", /\/login$/);
+  assert.ok(expiredAfterRestart.session && expiredAfterRestart.revision);
+});
+
+test("uncertain authenticated writes are never replayed and revoked grants block recovery after restart", async t => {
+  const f = await fixture(t);
+  const client = await f.client();
+  const login = await client.call("open", { path: "/login" });
+  assert.ok(login.session && login.view);
+  const account = await client.call("run", {
+    session: login.session,
+    revision: login.revision,
+    steps: [
+      { action: "fill", ref: ref(login.view, "textbox Email"), value: "synthetic@example.test" },
+      { action: "click", ref: ref(login.view, "button Log in") },
+    ],
+    expect: { signedIn: true, path: "/account" },
+  });
+  assert.ok(account.view);
+  const reserveRef = ref(account.view, "button Reserve pass");
+
+  const uncertain = await client.call("run", {
+    session: login.session,
+    revision: account.revision,
+    steps: [{ action: "click", ref: reserveRef }],
+    waitFor: { text: "Reservations: 1", timeoutMs: 100 },
+    expect: { signedIn: true, text: "Reservations: 1" },
+  }, true);
+  assert.equal(uncertain.completed, 1);
+  assert.match(uncertain.error ?? "", /Outcome unknown/);
+  assert.equal(uncertain.outcome?.state, "uncertain");
+  assert.equal(uncertain.outcome?.verified, false);
+  assert.equal(f.reservations(), 1);
+
+  const staleReplay = await client.call("run", {
+    session: login.session,
+    revision: account.revision,
+    steps: [{ action: "click", ref: reserveRef }],
+  }, true);
+  assert.equal(staleReplay.completed, 0);
+  assert.equal(f.reservations(), 1);
+
+  const inspected = await client.call("run", {
+    session: login.session,
+    waitFor: { text: "Reservations: 1" },
+    expect: { signedIn: true, text: "Reservations: 1" },
+  });
+  assert.equal(inspected.completed, 0);
+  assert.equal(inspected.outcome?.state, "signed_in");
+  assert.equal(inspected.outcome?.verified, true);
+  assert.equal(f.reservations(), 1);
+
+  await f.registry.change({ name: "alpha", action: "revoke", identity: "alpha@example.test" });
+  await f.restart();
+  assert.equal((await fetch(f.url, { method: "POST", headers: { Authorization: "Bearer " + f.a } })).status, 403);
+});
+
+test("only verified paths survive relaunch and recovery is scoped to the grant", async t => {
+  const f = await fixture(t);
+  const client = await f.client();
+  const name = "alpha";
+  const first = await client.call("open", { path: "/search", expect: { path: "/search" } });
+  const next = await client.call("run", {
+    session: first.session, revision: first.revision, navigate: "/next", expect: { path: "/wrong" },
+  }, true);
+  assert.equal(next.outcome?.verified, false);
+  await client.call("close", { session: first.session });
+  await f.registry.change({ action: "grant", name, identity: "beta@example.test" });
+  const other = await f.client(f.b);
+  const home = await other.call("open", { profile: name, resume: true });
+  assert.equal(new URL(home.url!).pathname, "/");
+  await other.call("close", { session: home.session });
+  const own = await client.call("open", { resume: true });
+  assert.equal(new URL(own.url!).pathname, "/search");
+  await f.registry.change({ action: "revoke", name, identity: "alpha@example.test" });
+  await f.registry.change({ action: "grant", name, identity: "alpha@example.test" });
+  const fresh = await client.call("open", { resume: true });
+  assert.equal(new URL(fresh.url!).pathname, "/");
+});

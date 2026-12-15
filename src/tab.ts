@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import type { Page } from "playwright-core";
 import { BrowsePage } from "./browse.ts";
 import { z } from "zod";
-import { View, type ViewMode } from "./view.ts";
+import { type Expect, expectSpec, reusablePath, verificationError } from "./state.ts";
+import { type SignalContext, View, type ViewMode } from "./view.ts";
 
 export const viewMode = z.enum(["full", "controls", "changes"]);
 export const findQuery = z.string().trim().min(1).max(200);
@@ -35,12 +36,19 @@ export const runInput = z.strictObject({
     state: z.enum(["visible", "hidden"]).optional(),
     timeoutMs: z.int().min(100).max(15000).optional(),
   }).optional(),
+  expect: expectSpec.optional(),
   offset: z.int().nonnegative().optional(),
 }).refine(input => !(input.navigate && input.steps?.length));
 
 type Run = z.infer<typeof runInput>;
 export type Step = z.infer<typeof step>;
 export type Wait = NonNullable<Run["waitFor"]>;
+export type ObserveCheck = {
+  requestedPath?: string | undefined;
+  actionError?: string | undefined;
+  completed?: number | undefined;
+  expect?: Expect | undefined;
+};
 
 function pageUrl(raw: string) {
   const parsed = new URL(raw);
@@ -61,6 +69,8 @@ export class Tab {
   #sites: ReadonlySet<string>;
   #view = new View();
   #notice = "";
+  #onPath: ((path: string) => void) | undefined;
+  #lastResponse: { url: string; status: number } | undefined;
 
   get notice() {
     return this.page instanceof BrowsePage ? this.page.notice : this.#notice;
@@ -75,14 +85,25 @@ export class Tab {
     return this.#sites.has(new URL(this.page.url()).origin);
   }
 
-  constructor(page: Page | BrowsePage, origin: string, sites: ReadonlySet<string>) {
+  #httpStatus(currentUrl: string) {
+    if (this.page instanceof BrowsePage) return this.page.httpStatus;
+    return this.#lastResponse?.url === currentUrl ? this.#lastResponse.status : undefined;
+  }
+
+  constructor(page: Page | BrowsePage, origin: string, sites: ReadonlySet<string>, onPath?: (path: string) => void) {
     this.page = page;
     this.#origin = origin;
     this.#sites = sites;
+    this.#onPath = onPath;
     if (page instanceof BrowsePage) {
       page.onNavigation = () => this.invalidate();
       return;
     }
+    page.on("response", response => {
+      if (response.request().isNavigationRequest() && response.frame() === page.mainFrame()) {
+        this.#lastResponse = { url: pageUrl(response.url()), status: response.status() };
+      }
+    });
     page.on("framenavigated", frame => {
       if (frame === page.mainFrame() && this.trusted) this.notice = "";
       this.invalidate();
@@ -94,7 +115,7 @@ export class Tab {
     this.#view.reset();
   }
 
-  async observe(mode: ViewMode = "full", offset = 0, find?: string, signal?: AbortSignal) {
+  async observe(mode: ViewMode = "full", offset = 0, find?: string, signal?: AbortSignal, check?: ObserveCheck) {
     this.#view.refs.clear();
     const generation = ++this.#generation;
     if (!this.trusted) throw new Error("Outside trusted sites");
@@ -108,33 +129,54 @@ export class Tab {
       throw new Error("Page changed during observation.");
     }
     const meta = { url: pageUrl(this.page.url()), title: pageTitle(title) };
+    const current = new URL(this.page.url());
+    const signals: SignalContext = {
+      requestedPath: check?.requestedPath,
+      httpStatus: this.#httpStatus(meta.url),
+      challenge: this.page instanceof BrowsePage ? this.page.challenge : undefined,
+      truncated,
+      actionError: check?.actionError,
+      pathname: current.pathname,
+      fullTitle: title,
+      expect: check?.expect,
+    };
+    const rendered = this.#view.render(tree, generation, mode, offset, find, meta, signals);
+    if (rendered.outcome?.verified && rendered.outcome.state !== "expired" && check?.expect?.path === current.pathname &&
+        current.origin === this.#origin && !current.search && reusablePath(current.pathname)) {
+      this.#onPath?.(current.pathname);
+    }
+    const error = !check?.actionError && rendered.outcome?.verified === false
+      ? verificationError(rendered.outcome, check?.completed ?? 0)
+      : undefined;
     return {
       session: this.session,
       revision: generation,
       notice: this.notice || (truncated ? "Large page. Browser snapshot truncated." : undefined),
-      ...this.#view.render(tree, generation, mode, offset, find, meta),
+      ...rendered,
+      ...(error ? { error } : {}),
     };
   }
 
-  async #observeAfterRun(mode: ViewMode = "full", offset = 0, find?: string, signal?: AbortSignal) {
+  async #observeAfterRun(mode: ViewMode = "full", offset = 0, find?: string, signal?: AbortSignal, check?: ObserveCheck) {
     try {
-      return await this.observe(mode, offset, find, signal);
+      return await this.observe(mode, offset, find, signal, check);
     } catch (error) {
       if (signal?.aborted || !this.trusted) throw error;
       if (!(this.page instanceof BrowsePage)) await this.page.waitForLoadState("domcontentloaded", { timeout: 2500 }).catch(() => {});
       if (signal?.aborted || !this.trusted) throw error;
-      return this.observe(mode, offset, find, signal);
+      return this.observe(mode, offset, find, signal, check);
     }
   }
 
   #blocked(completed: number) {
     return {
       session: this.session, revision: this.#generation, completed,
+      outcome: { state: "uncertain" as const, evidence: ["outside trusted sites"] },
       error: 'Outside trusted sites. Use navigate: "/" with this revision to return home. Check earlier writes before retrying.',
     };
   }
 
-  async run({ steps = [], navigate, revision, mode, find, offset, waitFor }: Run, signal: AbortSignal) {
+  async run({ steps = [], navigate, revision, mode, find, offset, waitFor, expect }: Run, signal: AbortSignal) {
     if (!this.trusted && navigate !== "/") return this.#blocked(0);
     if ((steps.length || navigate) && revision !== this.#generation) {
       return { error: "Actions require the latest revision. Observe again.", completed: 0 };
@@ -149,6 +191,7 @@ export class Tab {
       if (url && (url.origin !== this.#origin || url.username || url.password)) {
         return { error: "Path must stay on the profile origin.", completed: 0 };
       }
+      this.#lastResponse = undefined;
       this.invalidate();
       try {
         if (this.page instanceof BrowsePage) await this.page.navigate(url?.href ?? "back");
@@ -169,7 +212,10 @@ export class Tab {
           if (this.page instanceof BrowsePage) {
             await this.page.act(step, target);
             completed++;
-            if (this.notice) break;
+            if (this.notice) {
+              if (completed < steps.length) error = "Batch interrupted. Inspect the page before continuing.";
+              break;
+            }
             continue;
           }
           const locator = this.page.getByRef(target);
@@ -190,7 +236,7 @@ export class Tab {
           completed++;
         }
       } catch {
-        error = "Action failed. Inspect the page before retrying.";
+        error = "Outcome unknown. The action may have succeeded. Call run with the same session and no steps to check before retrying.";
       }
     }
     if (waitFor && !error && !signal.aborted && this.trusted) {
@@ -206,12 +252,30 @@ export class Tab {
           : "Outcome unknown. Expected text did not appear. Inspect before retrying.";
       }
     }
-    if (signal.aborted) return { error: "Control changed. Outcome unknown.", completed };
+    if (signal.aborted) {
+      return {
+        error: "Control changed. Outcome unknown.",
+        completed,
+        outcome: { state: "uncertain" as const, evidence: ["control changed"] },
+      };
+    }
+    const check: ObserveCheck = {
+      requestedPath: navigate && navigate !== "back" ? navigate : undefined,
+      actionError: error,
+      completed,
+      expect,
+    };
     try {
-      return { ...await this.#observeAfterRun(error ? "full" : mode, error ? 0 : offset, error ? undefined : find, signal), completed, error };
+      const observed = await this.#observeAfterRun(error ? "full" : mode, error ? 0 : offset, error ? undefined : find, signal, check);
+      const finalError = error ?? observed.error;
+      return { ...observed, completed, ...(finalError ? { error: finalError } : {}) };
     } catch {
       if (!this.trusted) return this.#blocked(completed);
-      return { error: "Observation failed. Inspect before retrying any actions.", completed };
+      return {
+        error: "Observation failed. Call run with the same session and no steps before retrying any actions.",
+        completed,
+        outcome: { state: "uncertain" as const, evidence: ["observation failed"] },
+      };
     }
   }
 }

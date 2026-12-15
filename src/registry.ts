@@ -33,6 +33,10 @@ export class Registry {
       CREATE TABLE IF NOT EXISTS profiles(name TEXT PRIMARY KEY, origin TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS trusted(name TEXT REFERENCES profiles(name), origin TEXT, PRIMARY KEY(name, origin));
       CREATE TABLE IF NOT EXISTS grants(name TEXT REFERENCES profiles(name), identity TEXT, PRIMARY KEY(name, identity));
+      CREATE TABLE IF NOT EXISTS resume_paths(
+        name TEXT, identity TEXT, path TEXT NOT NULL, PRIMARY KEY(name, identity),
+        FOREIGN KEY(name, identity) REFERENCES grants(name, identity) ON DELETE CASCADE
+      );
     `);
     for (const row of this.db.prepare("SELECT name, origin FROM profiles").all()) {
       this.attach(String(row.name), String(row.origin));
@@ -43,7 +47,15 @@ export class Registry {
   attach(name: string, site: string, fixture = false) {
     if (this.demo && site !== demoOrigin && !fixture) throw new Error("Demo only");
     const trusted = this.db.prepare("SELECT origin FROM trusted WHERE name = ?").all(name).map(row => String(row.origin));
-    this.profiles.set(name, new Profile(join(this.root, "profiles", name), site, this.idleMs, fixture, trusted));
+    const read = this.db.prepare("SELECT path FROM resume_paths WHERE name = ? AND identity = ?");
+    const write = this.db.prepare(`
+      INSERT INTO resume_paths VALUES (?, ?, ?)
+      ON CONFLICT(name, identity) DO UPDATE SET path = excluded.path WHERE path <> excluded.path
+    `);
+    this.profiles.set(name, new Profile(join(this.root, "profiles", name), site, this.idleMs, fixture, trusted, {
+      load: caller => String(read.get(name, caller)?.path ?? "/"),
+      save: (caller, path) => { write.run(name, caller, path); },
+    }));
   }
 
   create(name: string, site: string, trusted: string[] = []) {

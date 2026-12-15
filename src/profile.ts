@@ -7,12 +7,19 @@ import { Tab, type runInput } from "./tab.ts";
 import { launchRelay } from "./relay.ts";
 import { BrowsePage } from "./browse.ts";
 import { siteProxy } from "./network.ts";
+import { type Expect } from "./state.ts";
 import { type ViewMode } from "./view.ts";
 import { z } from "zod";
+
+type Recovery = {
+  load(caller: string): string;
+  save(caller: string, path: string): void;
+};
 
 type ViewOptions = {
   mode?: ViewMode | undefined;
   find?: string | undefined;
+  expect?: Expect | undefined;
 };
 
 const playground = fileURLToPath(new URL("./playground.html", import.meta.url));
@@ -27,17 +34,19 @@ export const inputEvent = z.discriminatedUnion("type", [
 
 export type Input = z.infer<typeof inputEvent>;
 
-async function initialView(tab: Tab, signal: AbortSignal, view?: ViewOptions) {
+async function initialView(tab: Tab, signal: AbortSignal, view?: ViewOptions, requestedPath?: string) {
+  const check = { requestedPath, expect: view?.expect };
   for (const ms of [150, 500]) {
     signal.throwIfAborted();
     try {
-      return await tab.observe(view?.mode, 0, view?.find, signal);
+      const result = await tab.observe(view?.mode, 0, view?.find, signal, check);
+      if (result.outcome?.verified !== false || result.outcome.state !== "uncertain") return result;
     } catch (error) {
       if (!tab.trusted || tab.page.isClosed()) throw error;
-      await delay(ms, undefined, { signal });
     }
+    await delay(ms, undefined, { signal });
   }
-  return tab.observe(view?.mode, 0, view?.find, signal);
+  return tab.observe(view?.mode, 0, view?.find, signal, check);
 }
 
 export class Profile {
@@ -53,14 +62,27 @@ export class Profile {
   #control: string | undefined;
   #ending: Promise<void> | undefined;
   #owner: string | undefined;
+  #recovery: Recovery;
 
-  constructor(directory: string, origin: string, idleMs: number, fixture = false, trusted: string[] = []) {
+  constructor(
+    directory: string,
+    origin: string,
+    idleMs: number,
+    fixture: boolean,
+    trusted: string[],
+    recovery: Recovery,
+  ) {
     this.directory = directory;
     this.origin = origin;
     this.idleMs = idleMs;
     this.fixture = fixture;
     this.sites = new Set([origin, ...trusted]);
+    this.#recovery = recovery;
   }
+
+  #recordPath = (path: string) => {
+    if (this.#owner) this.#recovery.save(this.#owner, path);
+  };
 
   get owner() { return this.#owner; }
   get session() { return this.#active?.tab.session; }
@@ -120,8 +142,8 @@ export class Profile {
       try {
         signal.throwIfAborted();
         const page = await BrowsePage.open(context, url.href, this.sites);
-        const tab = new Tab(page, this.origin, this.sites);
-        const result = await initialView(tab, signal, view);
+        const tab = new Tab(page, this.origin, this.sites, this.#recordPath);
+        const result = await initialView(tab, signal, view, url.pathname);
         if (context.isClosed()) throw new Error("Browser closed");
         this.#active = { context, tab };
         return result;
@@ -148,7 +170,7 @@ export class Profile {
       context.setDefaultTimeout(2500);
       context.setDefaultNavigationTimeout(12000);
       const page = context.pages()[0] ?? await context.newPage();
-      const tab = new Tab(page, this.origin, this.sites);
+      const tab = new Tab(page, this.origin, this.sites, this.#recordPath);
       await context.route("**/*", async route => {
         const request = route.request();
         if (!this.sites.has(new URL(request.url()).origin)) {
@@ -160,8 +182,12 @@ export class Profile {
         if (!this.fixture) return route.continue();
         const response = await route.fetch({ maxRedirects: 0 });
         try {
-          if (response.status() >= 300 && response.status() < 400) await route.abort();
-          else await route.fulfill({ response });
+          if (response.status() >= 300 && response.status() < 400) {
+            const location = response.headers()["location"];
+            const target = location ? new URL(location, request.url()) : undefined;
+            if (!target || !this.sites.has(target.origin)) await route.abort();
+            else await route.fulfill({ response });
+          } else await route.fulfill({ response });
         } finally {
           await response.dispose();
         }
@@ -172,7 +198,7 @@ export class Profile {
         void popup.close().catch(() => {});
       });
       await page.goto(url.href, { waitUntil: "domcontentloaded" });
-      const result = await initialView(tab, this.#controller.signal, view);
+      const result = await initialView(tab, this.#controller.signal, view, url.pathname);
       this.#active = { context, tab };
       return result;
     } catch (error) {
@@ -188,11 +214,20 @@ export class Profile {
 
   resume(caller: string, view?: ViewOptions) {
     const session = this.session;
-    if (!session) return Promise.resolve({ error: "No live session." });
-    return this.run(caller, {
-      session,
-      ...(view?.mode ? { mode: view.mode } : {}),
-      ...(view?.find ? { find: view.find } : {}),
+    if (!session) {
+      return this.#exclusive(caller, undefined, async () => ({
+        ...await this.#launch(this.#recovery.load(caller), view),
+        recovered: "relaunch" as const,
+      }));
+    }
+    return this.#exclusive(caller, session, async () => {
+      const result = await this.#active?.tab.run({
+        session,
+        ...(view?.mode ? { mode: view.mode } : {}),
+        ...(view?.find ? { find: view.find } : {}),
+        ...(view?.expect ? { expect: view.expect } : {}),
+      }, this.#controller.signal);
+      return result && typeof result === "object" ? { ...result, recovered: "live" as const } : result;
     });
   }
 

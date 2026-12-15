@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { type TestContext } from "node:test";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { z } from "zod";
+import { type Gate } from "../src/access.ts";
 import { Registry } from "../src/registry.ts";
 import { serve } from "../src/server.ts";
 
@@ -89,6 +90,14 @@ const result = z.object({
   url: z.string().optional(),
   title: z.string().optional(),
   notice: z.string().optional(),
+  recovered: z.enum(["live", "relaunch"]).optional(),
+  outcome: z.object({
+    state: z.enum(["signed_in", "signed_out", "expired", "challenge", "uncertain"]),
+    verified: z.boolean().optional(),
+    httpStatus: z.number().optional(),
+    redirectedFrom: z.string().optional(),
+    evidence: z.array(z.string()).optional(),
+  }).optional(),
   session: z.uuid().optional(),
   view: z.string().optional(),
   mode: z.string().optional(),
@@ -127,6 +136,13 @@ async function connect(url: URL, token: string) {
 
 export async function fixture(t: TestContext, idleMs?: number) {
   let hits = 0;
+  let reservations = 0;
+  const validTokens = new Set<string>();
+  const hasValidCookie = (header: string | undefined) => {
+    const token = /(?:^|;\s*)browsa_auth=([^;]+)/.exec(header ?? "")?.[1];
+    return Boolean(token && validTokens.has(token));
+  };
+  const filler = (prefix: string) => Array.from({ length: 150 }, (_, i) => `<li>${prefix} ${i + 1} with catalog details</li>`).join("");
   const destination = createServer((_, response) => {
     hits++;
     response.end("Foreign page");
@@ -136,7 +152,52 @@ export async function fixture(t: TestContext, idleMs?: number) {
   const target = destination.address();
   assert.ok(target && typeof target === "object");
   const site = createServer((request, response) => {
+    const parsed = new URL(request.url ?? "/", "http://localhost");
+    if (request.method === "POST" && parsed.pathname === "/login") {
+      request.resume();
+      request.once("end", () => {
+        const token = randomBytes(12).toString("hex");
+        validTokens.add(token);
+        response.writeHead(303, {
+          location: "/account",
+          "set-cookie": `browsa_auth=${token}; Path=/; Max-Age=3600; HttpOnly; SameSite=Lax`,
+        }).end();
+      });
+      return;
+    }
+    if (request.method === "POST" && parsed.pathname === "/account/reserve") {
+      request.resume();
+      request.once("end", () => {
+        if (!hasValidCookie(request.headers.cookie)) {
+          return response.writeHead(401, { "Content-Type": "application/json" }).end(JSON.stringify({ error: "expired" }));
+        }
+        reservations++;
+        response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ count: reservations }));
+      });
+      return;
+    }
     response.setHeader("Content-Type", "text/html");
+    if (parsed.pathname === "/login") {
+      const expired = parsed.searchParams.get("expired") === "1";
+      return response.end(`<!doctype html><title>Sign in</title><main><h1>Member sign in</h1>${
+        expired ? '<div role="alert">Session expired. Please sign in again.</div>' : ""
+      }<form method="post" action="/login"><label>Email <input name="email"></label><label>Password <input name="password" type="password"></label><button type="submit">Log in</button></form></main>`);
+    }
+    if (parsed.pathname === "/account") {
+      if (parsed.searchParams.get("soft") === "1") {
+        return response.end(`<!doctype html><title>Account</title><main><h1>Account preview</h1><ul>${filler("Preview item")}</ul><p>Session expired. Please sign in again.</p><a href="/login">Log in</a></main>`);
+      }
+      if (!hasValidCookie(request.headers.cookie)) {
+        return response.writeHead(302, { location: "/login?expired=1" }).end();
+      }
+      return response.end(`<!doctype html><title>Account</title><main><h1>Account overview</h1><button id="reserve">Reserve pass</button><output id="reserve-out">Reservations: ${reservations}</output><ul>${filler("Member benefit")}</ul><p>Member #4821</p><form method="post" action="/logout"><button type="submit">Sign out</button></form></main><script>document.getElementById("reserve").onclick=async()=>{const r=await fetch("/account/reserve",{method:"POST"});const d=await r.json();setTimeout(()=>{document.getElementById("reserve-out").textContent="Reservations: "+d.count;},300);};</script>`);
+    }
+    if (parsed.pathname === "/regal-like") {
+      return response.end(`<!doctype html><title>Rewards</title><main><h1>My Rewards</h1><ul>${filler("Public showtime")}</ul><button>Log in</button></main>`);
+    }
+    if (parsed.pathname === "/challenge") {
+      return response.end(`<!doctype html><title>Security check</title><main><h1>Checking access</h1><ul>${filler("Background listing")}</ul><div role="alert">Verify you are human before continuing.</div></main>`);
+    }
     if (request.url === "/redirect") {
       return response.writeHead(302, { location: `http://127.0.0.1:${target.port}/` }).end();
     }
@@ -148,7 +209,6 @@ export async function fixture(t: TestContext, idleMs?: number) {
     }
     if (request.url === "/search") return response.end(searchPage);
     if (request.url?.startsWith("/results")) {
-      const parsed = new URL(request.url, "http://localhost");
       const q = parsed.searchParams.get("q") ?? "";
       const status = parsed.searchParams.get("status") ?? "";
       return response.end(`<!doctype html><title>Search results</title><h1>Results for ${q} (${status})</h1><a href="/search">Back to search</a>`);
@@ -164,18 +224,19 @@ export async function fixture(t: TestContext, idleMs?: number) {
   const a = randomBytes(32).toString("hex");
   const b = randomBytes(32).toString("hex");
   const root = await mkdtemp(join(tmpdir(), "browsa-test-"));
-  const registry = new Registry(root, idleMs ?? 600000);
+  const gate: Gate = async req => {
+    if (req.headers.authorization === "Bearer " + a) return "alpha@example.test";
+    if (req.headers.authorization === "Bearer " + b) return "beta@example.test";
+    return;
+  };
+  let registry = new Registry(root, idleMs ?? 600000);
   registry.attach("alpha", origin, true);
   registry.attach("beta", origin, true);
   for (const name of ["alpha", "beta"]) {
     registry.db.prepare("INSERT INTO profiles VALUES (?, ?)").run(name, origin);
     await registry.change({ name, action: "grant", identity: name + "@example.test" });
   }
-  const server = await serve(registry, async req => {
-    if (req.headers.authorization === "Bearer " + a) return "alpha@example.test";
-    if (req.headers.authorization === "Bearer " + b) return "beta@example.test";
-    return;
-  });
+  let server = await serve(registry, gate);
   const clients = new Set<Awaited<ReturnType<typeof connect>>>();
   t.after(async () => {
     await Promise.all([...clients].map(client => client.close()));
@@ -184,12 +245,29 @@ export async function fixture(t: TestContext, idleMs?: number) {
     destination.close();
     await rm(root, { force: true, recursive: true, maxRetries: 3 });
   });
+  async function client(token = a) {
+    const connected = await connect(server.url, token);
+    clients.add(connected);
+    return connected;
+  }
   return {
-    ...server, a, b, registry, hits: () => hits,
-    async client(token = a) {
-      const client = await connect(server.url, token);
-      clients.add(client);
-      return client;
+    get url() { return server.url; },
+    get dashboard() { return server.dashboard; },
+    get registry() { return registry; },
+    stop: () => server.stop(),
+    a, b,
+    hits: () => hits,
+    reservations: () => reservations,
+    expireSessions: () => validTokens.clear(),
+    client,
+    async restart() {
+      await Promise.all([...clients].map(item => item.close()));
+      clients.clear();
+      await server.stop();
+      registry = new Registry(root, idleMs ?? 600000);
+      registry.attach("alpha", origin, true);
+      registry.attach("beta", origin, true);
+      server = await serve(registry, gate);
     },
   };
 }

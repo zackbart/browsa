@@ -5,7 +5,6 @@ const inputs = new Set(["textbox", "combobox", "searchbox", "spinbutton"]);
 
 export function ariaTree(value: string) {
   const root: Node[] = [];
-  const overlays: Node[] = [];
   const stack: { depth: number; children: Node[] }[] = [{ depth: -1, children: root }];
   for (const line of value.split("\n")) {
     const match = linePattern.exec(line);
@@ -32,9 +31,8 @@ export function ariaTree(value: string) {
     if (text && !inputs.has(role)) node.text = text;
     const children: Node[] = [];
     node.children = children;
-    if (role === "alert" || role === "dialog" || role === "alertdialog") overlays.push(node);
-    else stack.at(-1)!.children.push(node);
+    stack.at(-1)!.children.push(node);
     stack.push({ depth, children });
   }
-  return [...overlays, ...root];
+  return root;
 }

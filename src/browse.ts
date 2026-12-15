@@ -10,8 +10,12 @@ export class BrowsePage {
   #sites: ReadonlySet<string>;
   onNavigation = () => {};
   notice = "";
+  httpStatus: number | undefined;
+  challenge: { status: string; recommendation: string } | undefined;
 
   #outcome(result: { status?: number; challenge?: { status: string; recommendation: string } }) {
+    if (result.status !== undefined) this.httpStatus = result.status;
+    if (result.challenge) this.challenge = result.challenge;
     if (result.challenge?.status === "blocked") {
       this.notice = result.challenge.recommendation === "handoff"
         ? "Site verification required. Pause this step. Continue independent work and request verification only if essential."
@@ -43,10 +47,12 @@ export class BrowsePage {
   url() { return this.#url; }
   isClosed() { return this.#relay.isClosed(); }
 
-  #update(url: string) {
-    if (url !== this.#url) {
+  #update(url: string, navigated = false) {
+    if (navigated || url !== this.#url) {
       this.#url = url;
       this.notice = "";
+      this.httpStatus = undefined;
+      this.challenge = undefined;
       this.onNavigation();
     }
     if (!this.#sites.has(new URL(url).origin)) throw new Error("Blocked page");
@@ -79,6 +85,8 @@ export class BrowsePage {
     if (reply.structuredContent?.url) this.#update(reply.structuredContent.url);
     else await this.#current();
     this.notice = "";
+    this.httpStatus = undefined;
+    this.challenge = undefined;
     if (reply.structuredContent) this.#outcome(reply.structuredContent);
   }
 
@@ -90,8 +98,7 @@ export class BrowsePage {
       : step.action === "press" ? { key: step.key }
       : step.action === "fill" ? { value: step.value } : {};
     const { structuredContent: result } = await this.#relay.call(step.action, { tab: this.#tab, ref, timeout: 3000, ...input });
-    if (result?.url) this.#update(result.url);
-    if (result?.navigated) this.onNavigation();
+    if (result) this.#update(result.url ?? this.#url, result.navigated);
     if (result) this.#outcome(result);
   }
 

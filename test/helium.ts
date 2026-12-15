@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { Registry } from "../src/registry.ts";
 import { serve } from "../src/server.ts";
 
-type Result = { session: string; revision: number; view: string; completed: number; error?: string };
+type Result = { recovered?: string; outcome?: { verified?: boolean }; session: string; revision: number; view: string; completed: number; error?: string };
 
 test("public sites through Helium, OpenCode Browse and Browsa MCP", async t => {
   assert.equal(process.env.BROWSA_ENGINE, "helium");
@@ -43,8 +43,9 @@ test("public sites through Helium, OpenCode Browse and Browsa MCP", async t => {
   const value = "Read a book";
   const result = await call("run", { session, revision, steps: [
     { action: "fill", ref, value }, { action: "press", ref, key: "Enter" },
-  ], waitFor: { text: value } });
+  ], waitFor: { text: value }, expect: { path: "/todomvc/", text: value } });
   assert.equal(result.completed, 2);
+  assert.equal(result.outcome?.verified, true);
   assert.ok(result.view.includes(value));
   const stale = await call("run", { session, revision, steps: [{ action: "press", ref, key: "Enter" }] }, true);
   assert.equal(stale.completed, 0);
@@ -59,8 +60,11 @@ test("public sites through Helium, OpenCode Browse and Browsa MCP", async t => {
   await call("close", { session });
   await call("close", { session: second.session });
   const [resumed, form] = await Promise.all([
-    open("first"), call("open", { profile: "form", path: "/selenium/web/web-form.html", find: "select" }),
+    call("open", { profile: "first", resume: true, expect: { path: "/todomvc/", text: value } }),
+    call("open", { profile: "form", path: "/selenium/web/web-form.html", find: "select" }),
   ]);
+  assert.equal(resumed.recovered, "relaunch");
+  assert.equal(resumed.outcome?.verified, true);
   assert.ok(resumed.view.includes(value));
   const dropdown = /^(\d+\.\d+) combobox Dropdown \(select\)/m.exec(form.view)?.[1];
   assert.ok(dropdown);

@@ -1,3 +1,5 @@
+import { assessPage, type Outcome, type Row, type SignalInput } from "./state.ts";
+
 export type Node = {
   role: string;
   ref?: string;
@@ -11,19 +13,17 @@ export type Node = {
   cursor?: string;
 };
 
-type Row = {
-  description: string;
-  ref: string | undefined;
-  control: boolean;
-  group: number | undefined;
-};
-
 export type ViewMode = "full" | "controls" | "changes";
 
 export type PageMeta = {
   url: string;
   title: string;
 };
+
+export type SignalContext = Omit<SignalInput, "rows" | "url" | "title">;
+
+const overlayRoles = new Set(["alert", "dialog", "alertdialog"]);
+const alertRoles = new Set(["alert", "alertdialog"]);
 
 const controls = new Set([
   "button", "checkbox", "combobox", "link", "listbox", "menuitem", "menuitemcheckbox",
@@ -33,9 +33,12 @@ const controls = new Set([
 
 const items = new Set(["row", "listitem", "article", "combobox"]);
 
-function describe(node: Node) {
-  const text = ["textbox", "searchbox", "combobox"].includes(node.role) ? "" : node.text;
-  const label = [node.name, text].filter(Boolean).join(" ").replace(/\s+/g, " ").trim();
+function labelFor(node: Node) {
+  const text = ["textbox", "searchbox", "combobox", "spinbutton"].includes(node.role) ? "" : node.text;
+  return [node.name, text].filter(Boolean).join(" ").replace(/\s+/g, " ").trim();
+}
+
+function describe(node: Node, label: string) {
   return [
     node.role, label.length > 300 ? label.slice(0, 299) + "…" : label,
     node.disabled && "disabled", node.checked !== undefined && `checked=${node.checked}`,
@@ -43,22 +46,46 @@ function describe(node: Node) {
   ].filter(Boolean).join(" ");
 }
 
-function collect(nodes: (Node | string)[], out: Row[], nextGroup: { id: number }, inItem: boolean) {
+function hoistOverlays(nodes: (Node | string)[]) {
+  const overlays: Node[] = [];
+  function strip(items: (Node | string)[]): (Node | string)[] {
+    const rest: (Node | string)[] = [];
+    for (const node of items) {
+      if (typeof node === "string") {
+        rest.push(node);
+        continue;
+      }
+      if (overlayRoles.has(node.role)) {
+        overlays.push(node);
+        continue;
+      }
+      rest.push(node.children?.length ? { ...node, children: strip(node.children) } : node);
+    }
+    return rest;
+  }
+  const rest = strip(nodes);
+  return overlays.length ? [...overlays, ...rest] : rest;
+}
+
+function collect(nodes: (Node | string)[], out: Row[], nextGroup: { id: number }, inItem: boolean, inAlert: boolean) {
   for (const node of nodes) {
     if (typeof node === "string") {
-      const description = describe({ role: "text", text: node });
-      if (description !== "text") out.push({ description, ref: undefined, control: false, group: undefined });
+      const label = labelFor({ role: "text", text: node });
+      const description = describe({ role: "text" }, label);
+      if (description !== "text") out.push({ role: "text", label, description, ref: undefined, control: false, alert: inAlert, group: undefined });
       continue;
     }
     const start = out.length;
     const control = controls.has(node.role) || node.cursor === "pointer";
+    const isAlert = inAlert || alertRoles.has(node.role);
     const hasState = node.disabled !== undefined || node.checked !== undefined ||
       node.expanded !== undefined || node.selected !== undefined;
     if (control || hasState || node.name?.trim() || node.text?.trim()) {
-      out.push({ description: describe(node), ref: node.ref, control, group: undefined });
+      const label = labelFor(node);
+      out.push({ role: node.role, label, description: describe(node, label), ref: node.ref, control, alert: isAlert && !control, group: undefined });
     }
     const isItem = items.has(node.role);
-    if (node.children) collect(node.children, out, nextGroup, inItem || isItem);
+    if (node.children) collect(node.children, out, nextGroup, inItem || isItem, isAlert);
     const slice = out.slice(start);
     if (!slice.length || slice.some(row => row.group !== undefined)) continue;
     const card = !inItem && node.role === "generic" && slice.length >= 2 && slice.length <= 8 &&
@@ -97,17 +124,20 @@ function filterRows(all: Row[], mode: ViewMode, find: string | undefined) {
 export class View {
   #last: Map<string, { id: string; description: string }> | undefined;
   #lastMeta: PageMeta | undefined;
+  #lastOutcome: string | undefined;
   readonly refs = new Map<string, string>();
 
   reset() {
     this.refs.clear();
     this.#last = undefined;
     this.#lastMeta = undefined;
+    this.#lastOutcome = undefined;
   }
 
-  render(tree: unknown, generation: number, mode: ViewMode, offset: number, find: string | undefined, meta: PageMeta) {
+  render(tree: unknown, generation: number, mode: ViewMode, offset: number, find: string | undefined, meta: PageMeta, signals?: SignalContext) {
     const all: Row[] = [];
-    collect(tree as (Node | string)[], all, { id: 0 }, false);
+    collect(hoistOverlays(tree as (Node | string)[]), all, { id: 0 }, false, false);
+    const outcome: Outcome = assessPage({ rows: all, url: meta.url, title: meta.title, ...signals });
     const filtered = filterRows(all, mode, find);
     const current = new Map<string, { id: string; description: string }>();
     const page: { key: string; description: string; line: string; id: string; ref: string | undefined }[] = [];
@@ -137,13 +167,18 @@ export class View {
       if (!unchanged) lines.push(row.line);
     }
     const previousMeta = previous ? this.#lastMeta : undefined;
+    const previousOutcome = previous ? this.#lastOutcome : undefined;
+    const serializedOutcome = JSON.stringify(outcome);
     const store = mode !== "controls" && !partial;
     this.#last = store ? current : undefined;
     this.#lastMeta = store ? meta : undefined;
+    this.#lastOutcome = store ? serializedOutcome : undefined;
     const removed = previous && [...previous.keys()].filter(key => !current.has(key)).length;
+    const omitOutcome = Boolean(previous && !signals?.expect && !signals?.actionError && previousOutcome === serializedOutcome);
     return {
       url: previousMeta?.url === meta.url ? undefined : meta.url,
       title: meta.title && previousMeta?.title !== meta.title ? meta.title : undefined,
+      outcome: omitOutcome ? undefined : outcome,
       view: lines.join("\n"),
       mode: previous ? "changes" : mode === "controls" ? "controls" : "full",
       removed: removed || undefined,
