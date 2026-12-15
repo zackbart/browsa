@@ -25,7 +25,7 @@ async function reply(operation: Promise<unknown>) {
 }
 
 function tools(profile: Profile) {
-  const server = new McpServer({ name: "browsa", version: "0.1.0" });
+  const server = new McpServer({ name: "browsa", version: "dev" });
   server.registerTool("open", {
     description: "Open a path on the configured site. Use resume alone to recover a live session and view without navigating.",
     inputSchema: z.strictObject({

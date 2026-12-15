@@ -2,7 +2,7 @@
 
 Browsa gives an agent a browser that stays on your server when the agent disconnects. The goal is to let you watch or take over the same tab when a site needs you, without opening windows on your desktop.
 
-**Status — local prototype for trusted test sites.** This page tracks decisions, evidence and outstanding work. Update it as part of each change that moves a milestone or alters the design.
+**Status — local prototype for trusted test sites.** Development only. Run checks locally. Skip CI, release numbers and tags. This page tracks decisions, evidence and outstanding work. Update it as part of each change that moves a milestone or alters the design.
 
 ## Progress
 

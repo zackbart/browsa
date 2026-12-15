@@ -45,7 +45,7 @@ export function ref(view: string, label: string) {
 }
 
 async function connect(url: URL, token: string) {
-  const client = new Client({ name: "browsa-test", version: "1" });
+  const client = new Client({ name: "browsa-test", version: "dev" });
   await client.connect(new StreamableHTTPClientTransport(url, {
     requestInit: { headers: { Authorization: `Bearer ${token}` } },
   }));
