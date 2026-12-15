@@ -1,10 +1,19 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { chromium, type BrowserContext } from "playwright-core";
 import { Tab, type runInput } from "./tab.ts";
+import { launchRelay } from "./relay.ts";
+import { BrowsePage } from "./browse.ts";
 import { siteProxy } from "./network.ts";
+import { type ViewMode } from "./view.ts";
 import { z } from "zod";
+
+type ViewOptions = {
+  mode?: ViewMode | undefined;
+  find?: string | undefined;
+};
 
 const playground = fileURLToPath(new URL("./playground.html", import.meta.url));
 export const demoOrigin = "https://workspace.browsa.invalid";
@@ -16,13 +25,28 @@ export const inputEvent = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("key"), value: z.enum(["Backspace","Delete","Tab","Shift+Tab","Enter","Escape","ArrowLeft","ArrowRight","ArrowDown","ArrowUp","Home","End","Control+a"]) }),
 ]);
 
+export type Input = z.infer<typeof inputEvent>;
+
+async function initialView(tab: Tab, signal: AbortSignal, view?: ViewOptions) {
+  for (const ms of [150, 500]) {
+    signal.throwIfAborted();
+    try {
+      return await tab.observe(view?.mode, 0, view?.find, signal);
+    } catch (error) {
+      if (!tab.trusted || tab.page.isClosed()) throw error;
+      await delay(ms, undefined, { signal });
+    }
+  }
+  return tab.observe(view?.mode, 0, view?.find, signal);
+}
+
 export class Profile {
   readonly directory: string;
   readonly origin: string;
   readonly idleMs: number;
   readonly fixture: boolean;
   readonly sites: ReadonlySet<string>;
-  #active: { context: BrowserContext; tab: Tab } | undefined;
+  #active: { context: Pick<BrowserContext, "close">; tab: Tab } | undefined;
   #pending: Promise<unknown> | undefined;
   #expiry: NodeJS.Timeout | undefined;
   #controller = new AbortController();
@@ -77,10 +101,35 @@ export class Profile {
     }
   }
 
-  async #launch(path: string) {
+  #release(context: Pick<BrowserContext, "close">) {
+    if (this.#active?.context !== context) return;
+    this.#controller = new AbortController();
+    this.#active = undefined;
+    this.#control = undefined;
+    this.#owner = undefined;
+    clearTimeout(this.#expiry);
+  }
+
+  async #launch(path: string, view?: ViewOptions) {
     const url = new URL(path, this.origin);
     if (url.origin !== this.origin || url.username || url.password) throw new Error("Outside profile origin");
     await mkdir(this.directory, { recursive: true, mode: 0o700 });
+    if (!this.fixture && this.origin !== demoOrigin && process.env.BROWSA_ENGINE === "helium") {
+      const signal = this.#controller.signal;
+      const context = await launchRelay(this.directory, this.sites, signal, closed => this.#release(closed));
+      try {
+        signal.throwIfAborted();
+        const page = await BrowsePage.open(context, url.href, this.sites);
+        const tab = new Tab(page, this.origin, this.sites);
+        const result = await initialView(tab, signal, view);
+        if (context.isClosed()) throw new Error("Browser closed");
+        this.#active = { context, tab };
+        return result;
+      } catch (error) {
+        await context.close();
+        throw error;
+      }
+    }
     const proxy = this.fixture ? undefined : await siteProxy(this.sites);
     let context: BrowserContext | undefined;
     try {
@@ -94,18 +143,12 @@ export class Profile {
       });
       context.on("close", () => {
         proxy?.close();
-        if (this.#active?.context === context) {
-          this.#controller = new AbortController();
-          this.#active = undefined;
-          this.#control = undefined;
-          this.#owner = undefined;
-          clearTimeout(this.#expiry);
-        }
+        if (context) this.#release(context);
       });
       context.setDefaultTimeout(2500);
       context.setDefaultNavigationTimeout(12000);
       const page = context.pages()[0] ?? await context.newPage();
-      const tab = new Tab(page, this.sites);
+      const tab = new Tab(page, this.origin, this.sites);
       await context.route("**/*", async route => {
         const request = route.request();
         if (!this.sites.has(new URL(request.url()).origin)) {
@@ -129,7 +172,7 @@ export class Profile {
         void popup.close().catch(() => {});
       });
       await page.goto(url.href, { waitUntil: "domcontentloaded" });
-      const result = await tab.observe();
+      const result = await initialView(tab, this.#controller.signal, view);
       this.#active = { context, tab };
       return result;
     } catch (error) {
@@ -139,14 +182,18 @@ export class Profile {
     }
   }
 
-  open(caller: string, path: string) {
-    return this.#exclusive(caller, undefined, () => this.#launch(path));
+  open(caller: string, path: string, view?: ViewOptions) {
+    return this.#exclusive(caller, undefined, () => this.#launch(path, view));
   }
 
-  resume(caller: string) {
+  resume(caller: string, view?: ViewOptions) {
     const session = this.session;
     if (!session) return Promise.resolve({ error: "No live session." });
-    return this.run(caller, { session });
+    return this.run(caller, {
+      session,
+      ...(view?.mode ? { mode: view.mode } : {}),
+      ...(view?.find ? { find: view.find } : {}),
+    });
   }
 
   run(caller: string, input: z.infer<typeof runInput>) {
@@ -186,6 +233,7 @@ export class Profile {
   handBack() {
     if (!this.#control || !this.#active || this.#pending || this.#ending) throw new Error("Busy");
     this.#active.tab.invalidate();
+    this.#active.tab.notice = "";
     this.#control = undefined;
     this.#controller = new AbortController();
     this.#schedule();
@@ -196,7 +244,8 @@ export class Profile {
     if (!tab || !control || control !== this.#control || this.#pending || this.#ending) throw new Error("Control unavailable");
     tab.invalidate();
     try {
-      this.#pending = tab.page.goto(this.origin, { waitUntil: "domcontentloaded" });
+      this.#pending = tab.page instanceof BrowsePage ? tab.page.navigate(this.origin)
+        : tab.page.goto(this.origin, { waitUntil: "domcontentloaded" });
       await this.#pending;
     } finally {
       this.#pending = undefined;
@@ -207,6 +256,7 @@ export class Profile {
   async frame(session: string) {
     const page = this.#active?.tab.page;
     if (!page || this.session !== session || !this.sites.has(new URL(page.url()).origin)) throw new Error("No page");
+    if (page instanceof BrowsePage) return page.frame();
     return page.screenshot({ type: "jpeg", quality: 72, timeout: 2500 });
   }
 
@@ -215,6 +265,7 @@ export class Profile {
     if (!page || !control || this.#control !== control || this.#pending || this.#ending ||
       !this.sites.has(new URL(page.url()).origin)) throw new Error("Control unavailable");
     const send = async () => {
+      if (page instanceof BrowsePage) return page.input(event);
       switch (event.type) {
         case "click": return page.mouse.click(event.x, event.y);
         case "scroll":

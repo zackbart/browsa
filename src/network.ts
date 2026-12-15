@@ -26,11 +26,12 @@ export async function siteProxy(sites: ReadonlySet<string>) {
     const result = await lookup(host, { family: 4 }).catch(() => undefined);
     if (!result || !publicAddress(result.address) || client.destroyed) return client.destroy();
     const upstream = connect(443, result.address, () => {
+      upstream.setTimeout(300000);
       client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
       if (head.length) upstream.write(head);
       client.pipe(upstream).pipe(client);
     });
-    upstream.setTimeout(60000, () => upstream.destroy());
+    upstream.setTimeout(10000, () => upstream.destroy());
     client.on("close", () => upstream.destroy());
     upstream.on("error", () => client.destroy());
     upstream.on("close", () => client.destroy());

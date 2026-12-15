@@ -42,3 +42,61 @@ test("same-host HTTP MCP with one persistent browser", async t => {
   t.diagnostic(`Fill, click and observe (n=30) ${summarize(batch)}`);
   t.diagnostic(`Largest batch result ${Math.max(...bytes)} bytes of tool text`);
 });
+
+test("multi-step search, long-page find and in-session navigation efficiency", async t => {
+  const f = await fixture(t);
+  const client = await f.client();
+
+  const opened = await client.call("open", { path: "/orders" });
+  assert.ok(opened.session && opened.view);
+
+  let pagingCalls = 1;
+  let pagingBytes = Buffer.byteLength(JSON.stringify(opened));
+  let offset = opened.nextOffset;
+  let pageView = opened.view;
+  const pagingStart = performance.now();
+  while (!pageView.includes("#1187") && offset !== undefined) {
+    const page = await client.call("run", { session: opened.session, offset });
+    pagingCalls++;
+    pagingBytes += Buffer.byteLength(JSON.stringify(page));
+    pageView = page.view ?? "";
+    offset = page.nextOffset;
+  }
+  const pagingMs = performance.now() - pagingStart;
+  assert.match(pageView, /#1187/);
+
+  const findStart = performance.now();
+  const found = await client.call("run", { session: opened.session, find: "#1187" });
+  const findMs = performance.now() - findStart;
+  const findBytes = Buffer.byteLength(JSON.stringify(found));
+  assert.match(found.view ?? "", /button Approve/);
+
+  const navStart = performance.now();
+  const search = await client.call("run", { session: opened.session, revision: found.revision, navigate: "/search" });
+  const navMs = performance.now() - navStart;
+  assert.ok(search.view);
+
+  const submitStart = performance.now();
+  const results = await client.call("run", {
+    session: opened.session,
+    revision: search.revision,
+    steps: [
+      { action: "select", ref: ref(search.view, "combobox Status"), value: "Open only" },
+      { action: "fill", ref: ref(search.view, "searchbox Query"), value: "widgets" },
+      { action: "press", ref: ref(search.view, "searchbox Query"), key: "Enter" },
+    ],
+  });
+  const submitMs = performance.now() - submitStart;
+  assert.match(results.view ?? "", /Results for widgets \(open\)/);
+
+  const reopenStart = performance.now();
+  await client.call("close", { session: opened.session });
+  const reopened = await client.call("open", { path: "/search" });
+  const reopenMs = performance.now() - reopenStart;
+  assert.ok(reopened.session);
+
+  t.diagnostic(`Orders #1187 sequential paging: ${pagingCalls} calls, ${pagingBytes} bytes, ${pagingMs.toFixed(1)} ms`);
+  t.diagnostic(`Orders #1187 targeted find: 1 call, ${findBytes} bytes, ${findMs.toFixed(1)} ms`);
+  t.diagnostic(`In-session navigate: 1 call, ${navMs.toFixed(1)} ms vs close+open: 2 calls, ${reopenMs.toFixed(1)} ms`);
+  t.diagnostic(`Search select+fill+Enter: 1 call, ${submitMs.toFixed(1)} ms, ${Buffer.byteLength(JSON.stringify(results))} bytes`);
+});

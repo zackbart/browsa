@@ -3,6 +3,7 @@
     "scripts/*.ts",
     "test/*.test.ts",
     "test/bench.ts",
+    "test/helium.ts",
     "ui/app.ts"
   ],
   "project": [

@@ -7,7 +7,7 @@ import { z } from "zod";
 import { type Gate } from "./access.ts";
 import { inputEvent } from "./profile.ts";
 import { type Registry, operation, profileName } from "./registry.ts";
-import { runInput } from "./tab.ts";
+import { findQuery, runInput, viewMode } from "./tab.ts";
 
 async function reply(operation: Promise<unknown>) {
   const result = await operation.catch(() => ({ error: "Browser unavailable. Check the display, profile and site." }));
@@ -28,21 +28,24 @@ function tools(registry: Registry, caller: string) {
     annotations: { readOnlyHint: true },
   }, () => reply(Promise.resolve(registry.allowed(caller))));
   server.registerTool("open", {
-    description: "Start a session on a granted profile. Use resume without a path to recover your live tab.",
+    description: "Start a session on a granted profile. Use resume without a path to recover your live tab. Optional mode and find filter the initial view.",
     inputSchema: z.strictObject({
       profile: profileName.optional(),
       path: z.string().max(2048).startsWith("/").optional(),
       resume: z.boolean().optional(),
+      mode: viewMode.optional(),
+      find: findQuery.optional(),
     }).refine(input => !(input.resume && input.path)),
-  }, ({ path, resume, profile }) => {
+  }, ({ path, resume, profile, mode, find }) => {
     const names = registry.allowed(caller);
     const name = profile ?? (names.length === 1 ? names[0] : undefined);
     const target = name && names.includes(name) && registry.profiles.get(name);
     if (!target) return reply(Promise.resolve({ error: "Choose a granted profile using profiles." }));
-    return reply(resume ? target.resume(caller) : target.open(caller, path ?? "/"));
+    const view = { mode, find };
+    return reply(resume ? target.resume(caller, view) : target.open(caller, path ?? "/", view));
   });
   server.registerTool("run", {
-    description: "Observe or batch actions with the latest revision. Wait for exact visible text in the same call with waitFor. Inspect uncertain outcomes before retrying. Full and controls replace refs. Changes keeps unchanged refs. Use nextOffset as offset.",
+    description: "Observe, navigate same-origin paths or back, or batch fill, click, press, and select actions with the latest revision. Filter long pages with find. Navigation also requires revision. waitFor matches exact visible or hidden text by default. Use exact: false for substrings. Inspect uncertain outcomes before retrying. Full and controls replace refs; changes keeps unchanged refs.",
     inputSchema: runInput,
   }, input => reply(owned(input.session)?.run(caller, input) ?? missing()));
   server.registerTool("close", {

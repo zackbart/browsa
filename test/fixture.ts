@@ -12,6 +12,7 @@ import { Registry } from "../src/registry.ts";
 import { serve } from "../src/server.ts";
 
 const page = `<!doctype html>
+<title>Home</title>
 <label>Item <input id="item"></label>
 <button onclick="save()">Save</button>
 <button onclick="document.querySelector('button').outerHTML = '<button>Replacement</button>'">Replace</button>
@@ -29,7 +30,64 @@ function save() {
 }
 </script>`;
 
+const searchPage = `<!doctype html>
+<title>Catalog search</title>
+<main>
+  <h1>Catalog search</h1>
+  <form action="/results" method="get">
+    <label for="q">Query</label>
+    <input id="q" name="q" type="search">
+    <label for="status">Status</label>
+    <select id="status" name="status">
+      <option value="all">All</option>
+      <option value="open">Open only</option>
+      <option value="closed">Closed only</option>
+    </select>
+  </form>
+  <button id="load">Run async check</button>
+  <button id="open-dialog">Open help</button>
+  <div id="dialog" hidden tabindex="-1" role="dialog" aria-label="Help">
+    <p>Press Escape to dismiss</p>
+    <button id="close-dialog">Close help</button>
+  </div>
+  <label>Token <input type="password" value="s3cr3t-value"></label>
+  <output id="async-out"></output>
+</main>
+<script>
+document.getElementById("load").onclick = () => {
+  const out = document.getElementById("async-out");
+  out.textContent = "Loading results...";
+  setTimeout(() => { out.textContent = "Showing 3 matches for widgets"; }, 200);
+};
+const dialog = document.getElementById("dialog");
+document.getElementById("open-dialog").onclick = () => {
+  dialog.hidden = false;
+  document.getElementById("close-dialog").focus();
+};
+dialog.addEventListener("keydown", event => {
+  if (event.key === "Escape") dialog.hidden = true;
+});
+</script>`;
+
+const ordersPage = `<!doctype html>
+<title>Orders</title>
+<main>
+  <h1>Orders</h1>
+  <table>
+    <thead><tr><th>Order</th><th>Customer</th><th>Status</th><th>Action</th></tr></thead>
+    <tbody>
+      ${Array.from({ length: 200 }, (_, i) => {
+        const id = 1001 + i;
+        const status = i % 10 === 6 ? "Overdue" : "Open";
+        return `<tr><td>#${id}</td><td>Customer ${i + 1}</td><td id="s-${id}">${status}</td><td><button onclick="document.getElementById('s-${id}').textContent='Approved'">Approve</button><a href="/next">Details</a></td></tr>`;
+      }).join("")}
+    </tbody>
+  </table>
+</main>`;
+
 const result = z.object({
+  url: z.string().optional(),
+  title: z.string().optional(),
   notice: z.string().optional(),
   session: z.uuid().optional(),
   view: z.string().optional(),
@@ -38,6 +96,7 @@ const result = z.object({
   revision: z.number().optional(),
   completed: z.number().optional(),
   nextOffset: z.number().optional(),
+  total: z.number().optional(),
   closed: z.boolean().optional(),
   error: z.string().optional(),
 });
@@ -60,6 +119,7 @@ async function connect(url: URL, token: string) {
       const content = response.content[0];
       assert.ok(content?.type === "text");
       assert.equal(Boolean(response.isError), error, content.text);
+      if (error && !content.text.startsWith("{")) return { error: content.text };
       return result.parse(JSON.parse(content.text));
     },
   };
@@ -84,8 +144,17 @@ export async function fixture(t: TestContext, idleMs?: number) {
       return response.end(`<a href="http://127.0.0.1:${target.port}/">Outside</a><a href="/next" target="_blank">Popup</a>`);
     }
     if (request.url === "/large") {
-      response.end(Array.from({ length: 1000 }, (_, i) => `<button>Item ${i}</button>`).join(""));
-    } else response.end(request.url === "/next" ? "<h1>Arrived</h1>" : page);
+      return response.end(Array.from({ length: 1000 }, (_, i) => `<button>Item ${i}</button>`).join(""));
+    }
+    if (request.url === "/search") return response.end(searchPage);
+    if (request.url?.startsWith("/results")) {
+      const parsed = new URL(request.url, "http://localhost");
+      const q = parsed.searchParams.get("q") ?? "";
+      const status = parsed.searchParams.get("status") ?? "";
+      return response.end(`<!doctype html><title>Search results</title><h1>Results for ${q} (${status})</h1><a href="/search">Back to search</a>`);
+    }
+    if (request.url === "/orders") return response.end(ordersPage);
+    response.end(request.url === "/next" ? "<!doctype html><title>Next page</title><h1>Arrived</h1>" : page);
   });
   site.listen(0, "127.0.0.1");
   await once(site, "listening");

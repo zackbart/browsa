@@ -222,3 +222,165 @@ test("blocked navigation keeps the trusted page usable and popups report a notic
   profile.handBack();
   assert.match((await client.call("run", { session })).view ?? "", /textbox Item/);
 });
+
+test("submit search forms with select and Enter, dismiss dialogs and wait flexibly", async t => {
+  const f = await fixture(t);
+  const client = await f.client();
+  const opened = await client.call("open", { path: "/search" });
+  assert.ok(opened.session && opened.view);
+  assert.equal(opened.title, "Catalog search");
+  assert.match(opened.url ?? "", /\/search$/);
+  assert.doesNotMatch(opened.view, /s3cr3t/);
+  const secretProbe = await client.call("run", { session: opened.session, find: "s3cr3t" });
+  assert.equal(secretProbe.view, "");
+  assert.equal(secretProbe.total, 0);
+
+  const full = await client.call("run", { session: opened.session });
+  assert.ok(full.view);
+  const dialogOpen = await client.call("run", {
+    session: opened.session,
+    revision: full.revision,
+    steps: [{ action: "click", ref: ref(full.view, "button Open help") }],
+  });
+  assert.match(dialogOpen.view ?? "", /Press Escape to dismiss/);
+  const dismissed = await client.call("run", {
+    session: opened.session,
+    revision: dialogOpen.revision,
+    steps: [{ action: "press", ref: ref(dialogOpen.view!, "button Close help"), key: "Escape" }],
+  });
+  assert.doesNotMatch(dismissed.view ?? "", /Press Escape to dismiss/);
+
+  const asyncDone = await client.call("run", {
+    session: opened.session,
+    revision: dismissed.revision,
+    steps: [{ action: "click", ref: ref(dismissed.view!, "button Run async check") }],
+    waitFor: { text: "Loading results...", state: "hidden" },
+  });
+  assert.match(asyncDone.view ?? "", /Showing 3 matches for widgets/);
+  await client.call("run", {
+    session: opened.session,
+    waitFor: { text: "Showing 3", timeoutMs: 120 },
+  }, true);
+  const partialWait = await client.call("run", {
+    session: opened.session,
+    waitFor: { text: "Showing 3", exact: false },
+  });
+  assert.match(partialWait.view ?? "", /Showing 3 matches for widgets/);
+
+  await client.call("run", {
+    session: opened.session,
+    revision: partialWait.revision,
+    steps: [{ action: "press", ref: ref(partialWait.view!, "searchbox Query"), key: "Control+l" }],
+  }, true);
+
+  const submitted = await client.call("run", {
+    session: opened.session,
+    revision: partialWait.revision,
+    steps: [
+      { action: "select", ref: ref(partialWait.view!, "combobox Status"), value: "Open only" },
+      { action: "fill", ref: ref(partialWait.view!, "searchbox Query"), value: "widgets" },
+      { action: "press", ref: ref(partialWait.view!, "searchbox Query"), key: "Enter" },
+    ],
+  });
+  assert.equal(submitted.completed, 3);
+  assert.equal(submitted.title, "Search results");
+  assert.match(submitted.url ?? "", /\/results$/);
+  assert.match(submitted.view ?? "", /heading Results for widgets \(open\)/);
+
+  const backToSearch = await client.call("run", { session: opened.session, revision: submitted.revision, navigate: "/search" });
+  const stopped = await client.call("run", {
+    session: opened.session,
+    revision: backToSearch.revision,
+    steps: [
+      { action: "fill", ref: ref(backToSearch.view!, "searchbox Query"), value: "tea" },
+      { action: "press", ref: ref(backToSearch.view!, "searchbox Query"), key: "Enter" },
+      { action: "click", ref: ref(backToSearch.view!, "button Open help") },
+    ],
+  }, true);
+  assert.equal(stopped.completed, 2);
+  assert.match(stopped.view ?? "", /Results for tea/);
+});
+
+test("find locates table rows and controls on long pages without paging", async t => {
+  const f = await fixture(t);
+  const client = await f.client();
+  const opened = await client.call("open", { path: "/orders" });
+  assert.ok(opened.session && opened.view && opened.nextOffset && opened.total);
+  assert.equal(opened.title, "Orders");
+  assert.doesNotMatch(opened.view, /\browgroup\b/);
+  assert.doesNotMatch(opened.view, /^\d+\.\d+ row$/m);
+
+  const found = await client.call("run", {
+    session: opened.session,
+    find: "Customer 187 Overdue",
+  });
+  assert.equal(found.mode, "full");
+  assert.equal(found.total, 5);
+  assert.match(found.view ?? "", /cell #1187/);
+  assert.match(found.view ?? "", /button Approve/);
+
+  await client.call("run", {
+    session: opened.session,
+    revision: opened.revision,
+    steps: [{ action: "click", ref: ref(opened.view, "button Approve") }],
+  }, true);
+
+  const approved = await client.call("run", {
+    session: opened.session,
+    revision: found.revision,
+    steps: [{ action: "click", ref: ref(found.view!, "button Approve") }],
+    find: "#1187",
+  });
+  assert.equal(approved.completed, 1);
+  assert.match(approved.view ?? "", /cell Approved/);
+
+  const other = await f.client(f.b);
+  const direct = await other.call("open", { path: "/large", mode: "controls", find: "Item 850" });
+  assert.equal(direct.mode, "controls");
+  assert.equal(direct.total, 1);
+  assert.match(direct.view ?? "", /button Item 850$/);
+  assert.equal(direct.nextOffset, undefined);
+});
+
+test("navigate same-origin paths and back in-session while enforcing origin boundaries", async t => {
+  const f = await fixture(t);
+  const client = await f.client();
+  const opened = await client.call("open");
+  assert.ok(opened.session && opened.view);
+  assert.equal(opened.title, "Home");
+  assert.match(opened.url ?? "", /\/$/);
+
+  const sameChanges = await client.call("run", { session: opened.session, mode: "changes" });
+  assert.equal(sameChanges.mode, "changes");
+  assert.equal(sameChanges.url, undefined);
+  assert.equal(sameChanges.title, undefined);
+
+  await client.call("run", { session: opened.session, revision: opened.revision, navigate: "/next" }, true);
+  const next = await client.call("run", { session: opened.session, revision: sameChanges.revision, navigate: "/next" });
+  assert.equal(next.session, opened.session);
+  assert.equal(next.title, "Next page");
+  assert.match(next.url ?? "", /\/next$/);
+  assert.match(next.view ?? "", /heading Arrived/);
+
+  await client.call("run", {
+    session: opened.session,
+    revision: opened.revision,
+    steps: [{ action: "click", ref: ref(opened.view, "button Save") }],
+  }, true);
+
+  const back = await client.call("run", { session: opened.session, revision: next.revision, navigate: "back" });
+  assert.equal(back.session, opened.session);
+  assert.equal(back.title, "Home");
+  assert.match(back.view ?? "", /button Save/);
+
+  await client.call("run", { session: opened.session, revision: back.revision, navigate: `//${f.url.host}/mcp` }, true);
+  await client.call("run", { session: opened.session, revision: back.revision, navigate: "/redirect" }, true);
+  assert.equal(f.hits(), 0);
+
+  await client.call("run", {
+    session: opened.session,
+    revision: back.revision,
+    navigate: "/next",
+    steps: [{ action: "click", ref: ref(back.view!, "button Save") }],
+  }, true);
+});
