@@ -44,6 +44,6 @@ Create separate Access apps for dashboard and MCP ([managed OAuth](https://devel
 
 ## Compatibility and performance
 
-Regal listings worked. During the last authorized attempt Browsa saw a disabled submit button. Membership showed no proof of sign-in before or after restart. No standing rule. Helium started in 1.5 s on one server. Site load varied by over 10 s.
+Regal listings worked. The login form accepted the submit event and then disabled the button. During the next 22 seconds the browser recorded Cloudflare verification traffic and no Regal login request. Membership stayed unverified. A public test adding the failed Cloudflare subdomain still failed DNS resolution. The cause remains open. No standing rule. Helium started in 1.5 s on one server. Site load varied by over 10 s.
 
 In a Playwright fixture run of `pnpm run bench`, reconnect and observe took 51 ms p95. Searching 200 rows took one call (291 bytes), paging took six (21,411 bytes) and unchanged filtered polling took 114 bytes.
