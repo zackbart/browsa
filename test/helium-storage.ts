@@ -34,7 +34,9 @@ test("Helium flushes fresh cookies and localStorage on close and restores them a
     return reopened;
   };
   await check();
-  crash();
+  for (let i = 0; i < 100 && await exitType() !== "Crashed"; i++) await delay(100);
+  assert.equal(await exitType(), "Crashed");
+  assert.ok(crash());
   for (let i = 0; profile.session && i < 100; i++) await delay(100);
   assert.equal(await exitType(), "Crashed");
   const recovered = await check();
