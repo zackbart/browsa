@@ -57,7 +57,7 @@ A native dialog pauses the page and returns `dialog: { type, message }`. Answer 
 
 Overlay `compose.deadbolt.yaml` on `compose.yaml`, with `BROWSA_STATE` as an absolute private directory. It runs a separate `agents`-only worker over a private Unix socket. Unlock it after each worker restart. Or run on the host: `node scripts/deadbolt.ts /private/rules.json --watch`.
 
-Private rules bind `identity`, `profile`, `item`, `origins` and optional `fields` (`username`, `password`, `otp`). Then `run` with `secret: { ref, item, field }`, one field at a time.
+Private rules bind `identity`+`profile` to an explicit `item`+`origins` or `vault: "agents"` (+ optional `tags`, matched by login domain). Fill via `secret: { ref, item, field }`.
 
 ## Run
 
