@@ -1,0 +1,7 @@
+services:
+  browsa:
+    environment:
+      BROWSA_VNC: "1"
+    ports:
+      - "${BROWSA_VNC_BIND:?Set the Tailscale IP for VNC}:7319:7319"
+      - "${BROWSA_VNC_BIND}:5900:5900"
