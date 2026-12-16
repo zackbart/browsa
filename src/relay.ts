@@ -173,10 +173,10 @@ export async function launchRelay(
     try {
       await cdp(tabId, "Page.startScreencast", {
         format: "jpeg",
-        quality: 70,
+        quality: 58,
         maxWidth: 1280,
         maxHeight: 720,
-        everyNthFrame: 1,
+        everyNthFrame: 2,
       });
     } catch (error) {
       if (screencasts.get(tabId) === onFrame) screencasts.delete(tabId);

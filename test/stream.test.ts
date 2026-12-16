@@ -188,3 +188,35 @@ test("stream WebSocket enforces access gate, supports copy/cut/paste/undo, and b
   await profile.end();
   await stream.waitUntil(() => stream.closed);
 });
+
+test("reopening a profile after end streams frames cleanly and coalesces moves ahead of clicks", async t => {
+  const f = await fixture(t);
+  const profile = f.registry.profiles.get("alpha")!;
+
+  await profile.startHuman("/");
+  const firstSession = profile.session!;
+  const firstStream = await openStream(f.dashboard, "alpha", firstSession, f.a);
+  await firstStream.waitUntil(() => firstStream.frames.length > 0);
+  await profile.end();
+  await firstStream.waitUntil(() => firstStream.closed);
+  assert.ok(firstStream.messages.some(m => m.type === "status" && m.state === "ended"));
+
+  await profile.startHuman("/");
+  const secondSession = profile.session!;
+  const control = profile.status().control;
+  const secondStream = await openStream(f.dashboard, "alpha", secondSession, f.a);
+  t.after(() => secondStream.close());
+  await secondStream.waitUntil(() => secondStream.frames.length > 0);
+  assert.equal(secondStream.closed, false);
+  assert.equal(secondStream.messages.some(m => m.type === "status" && m.state === "ended"), false);
+
+  secondStream.send({ type: "ack" });
+  const moves = Array.from({ length: 20 }, (_, i) => profile.input(control, { type: "move", x: 10 + i * 5, y: 10 }));
+  const down = profile.input(control, { type: "down", x: 90, y: 19, button: "left", clickCount: 1 });
+  const up = profile.input(control, { type: "up", x: 90, y: 19, button: "left", clickCount: 1 });
+  await Promise.all([...moves, down, up]);
+  await profile.input(control, { type: "text", value: "reopened-ok" });
+  await profile.input(control, { type: "key", value: "Control+a" });
+  const copied = await profile.input(control, { type: "key", value: "Control+c" });
+  assert.equal(copied?.clipboard, "reopened-ok");
+});

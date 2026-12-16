@@ -106,6 +106,13 @@ export class Profile {
   #latestFrame: Buffer | undefined;
   #lastStatus: StreamStatus | undefined;
   #inputTail: Promise<unknown> = Promise.resolve();
+  #queuedMove: {
+    control: string;
+    event: Extract<Input, { type: "move" }>;
+    resolve: () => void;
+    reject: (error: Error) => void;
+  } | undefined;
+  #moveScheduled = false;
 
   constructor(
     directory: string,
@@ -219,9 +226,12 @@ export class Profile {
 
   #release(context: Pick<BrowserContext, "close">) {
     if (this.#active?.context !== context) return;
+    this.#dropQueuedMove(new Error("Control unavailable"));
     this.#stopActiveStream();
     this.#emitStatus({ type: "status", state: "ended" });
     this.#viewers.clear();
+    this.#lastStatus = undefined;
+    this.#latestFrame = undefined;
     this.#active.tab.clearSecrets();
     this.#controller = new AbortController();
     this.#active = undefined;
@@ -234,6 +244,8 @@ export class Profile {
   async #launch(target: string, view?: ViewOptions) {
     const url = resolveTargetUrl(target, this.origin || undefined, this.sites);
     if (!url) throw new Error(this.origin ? "Outside profile origin" : "Invalid HTTPS URL");
+    this.#lastStatus = undefined;
+    this.#latestFrame = undefined;
     await mkdir(this.directory, { recursive: true, mode: 0o700 });
     if (!this.fixture && this.origin !== demoOrigin && process.env.BROWSA_ENGINE === "helium") {
       const signal = this.#controller.signal;
@@ -485,7 +497,16 @@ export class Profile {
     const stop = this.#stopStream;
     this.#stopStream = undefined;
     this.#latestFrame = undefined;
+    this.#lastStatus = undefined;
     if (stop) void stop().catch(() => {});
+  }
+
+  #dropQueuedMove(error?: Error) {
+    const queued = this.#queuedMove;
+    this.#queuedMove = undefined;
+    if (!queued) return;
+    if (error) queued.reject(error);
+    else queued.resolve();
   }
 
   #syncStream() {
@@ -582,10 +603,10 @@ export class Profile {
         };
         await cdp.send("Page.startScreencast", {
           format: "jpeg",
-          quality: 70,
+          quality: 58,
           maxWidth: 1280,
           maxHeight: 720,
-          everyNthFrame: 1,
+          everyNthFrame: 2,
         });
       }
       firstFrameTimer = setTimeout(() => {
@@ -643,12 +664,13 @@ export class Profile {
   stream(session: string, listener: StreamListener) {
     if (!this.#active || this.session !== session || this.#ending) throw new Error("No page");
     this.#viewers.add(listener);
-    if (this.#control && this.#latestFrame) {
+    if (this.#viewers.size === 1) {
+      this.#syncStream();
+    } else if (this.#control && this.#latestFrame) {
       listener.onFrame(this.#latestFrame);
-    } else if (this.#lastStatus) {
+    } else if (this.#lastStatus && this.#lastStatus.state !== "ended") {
       listener.onStatus(this.#lastStatus);
     }
-    if (this.#viewers.size === 1) this.#syncStream();
     return () => {
       this.#viewers.delete(listener);
       if (!this.#viewers.size) this.#stopActiveStream();
@@ -717,57 +739,82 @@ export class Profile {
     return frame;
   }
 
+  async #runInput(page: Tab["page"], control: string, event: z.infer<typeof inputEvent>): Promise<{ clipboard?: string } | undefined> {
+    const current = this.#active?.tab.page;
+    if (!current || current !== page || this.#control !== control || this.#pending || this.#ending ||
+      !allowedUrl(current.url(), this.sites)) {
+      throw new Error("Control unavailable");
+    }
+    try {
+      if (current instanceof BrowsePage) return await current.input(event);
+      let clipboard: string | undefined;
+      if (event.type === "key" && (event.value === "Control+c" || event.value === "Control+x")) {
+        const selected = await current.evaluate(readSelectedText).catch(() => "");
+        if (selected) clipboard = selected;
+      }
+      switch (event.type) {
+        case "move":
+          await current.mouse.move(event.x, event.y);
+          break;
+        case "down":
+          await current.mouse.move(event.x, event.y);
+          await current.mouse.down({ button: event.button ?? "left", clickCount: event.clickCount ?? 1 });
+          break;
+        case "up":
+          await current.mouse.move(event.x, event.y);
+          await current.mouse.up({ button: event.button ?? "left", clickCount: event.clickCount ?? 1 });
+          break;
+        case "click":
+          await current.mouse.click(event.x, event.y, { button: event.button ?? "left", clickCount: event.clickCount ?? 1 });
+          break;
+        case "scroll":
+          await current.mouse.move(event.x, event.y);
+          await current.mouse.wheel(event.dx ?? 0, event.dy);
+          break;
+        case "key":
+          await current.keyboard.press(event.value);
+          break;
+        case "text":
+          await current.keyboard.insertText(event.value);
+          break;
+      }
+      return clipboard ? { clipboard } : undefined;
+    } finally {
+      this.#schedule();
+    }
+  }
+
   input(control: string, event: z.infer<typeof inputEvent>): Promise<{ clipboard?: string } | undefined> {
     const page = this.#active?.tab.page;
     if (!page || !control || this.#control !== control || this.#pending || this.#ending ||
       !allowedUrl(page.url(), this.sites)) {
       return Promise.reject(new Error("Control unavailable"));
     }
-    const run = async (): Promise<{ clipboard?: string } | undefined> => {
-      const current = this.#active?.tab.page;
-      if (!current || current !== page || this.#control !== control || this.#pending || this.#ending ||
-        !allowedUrl(current.url(), this.sites)) {
-        throw new Error("Control unavailable");
-      }
-      try {
-        if (current instanceof BrowsePage) return await current.input(event);
-        let clipboard: string | undefined;
-        if (event.type === "key" && (event.value === "Control+c" || event.value === "Control+x")) {
-          const selected = await current.evaluate(readSelectedText).catch(() => "");
-          if (selected) clipboard = selected;
-        }
-        switch (event.type) {
-          case "move":
-            await current.mouse.move(event.x, event.y);
-            break;
-          case "down":
-            await current.mouse.move(event.x, event.y);
-            await current.mouse.down({ button: event.button ?? "left", clickCount: event.clickCount ?? 1 });
-            break;
-          case "up":
-            await current.mouse.move(event.x, event.y);
-            await current.mouse.up({ button: event.button ?? "left", clickCount: event.clickCount ?? 1 });
-            break;
-          case "click":
-            await current.mouse.click(event.x, event.y, { button: event.button ?? "left", clickCount: event.clickCount ?? 1 });
-            break;
-          case "scroll":
-            await current.mouse.move(event.x, event.y);
-            await current.mouse.wheel(event.dx ?? 0, event.dy);
-            break;
-          case "key":
-            await current.keyboard.press(event.value);
-            break;
-          case "text":
-            await current.keyboard.insertText(event.value);
-            break;
-        }
-        return clipboard ? { clipboard } : undefined;
-      } finally {
-        this.#schedule();
-      }
-    };
-    const next = this.#inputTail.catch(() => {}).then(run);
+    if (event.type === "move") {
+      return new Promise<undefined>((resolve, reject) => {
+        this.#dropQueuedMove();
+        this.#queuedMove = { control, event, resolve: () => resolve(undefined), reject };
+        if (this.#moveScheduled) return;
+        this.#moveScheduled = true;
+        const drain = async () => {
+          this.#moveScheduled = false;
+          const queued = this.#queuedMove;
+          this.#queuedMove = undefined;
+          if (!queued) return;
+          try {
+            await this.#runInput(page, queued.control, queued.event);
+            queued.resolve();
+          } catch (error) {
+            queued.reject(error instanceof Error ? error : new Error("Control unavailable"));
+          }
+        };
+        this.#inputTail = this.#inputTail.catch(() => {}).then(drain);
+      });
+    }
+    if (event.type === "down" || event.type === "up" || event.type === "click" || event.type === "scroll") {
+      this.#dropQueuedMove();
+    }
+    const next = this.#inputTail.catch(() => {}).then(() => this.#runInput(page, control, event));
     this.#inputTail = next.catch(() => {});
     return next;
   }
@@ -779,9 +826,12 @@ export class Profile {
   async #shutdown() {
     this.#controller.abort();
     clearTimeout(this.#expiry);
+    this.#dropQueuedMove(new Error("Control unavailable"));
     this.#stopActiveStream();
     this.#emitStatus({ type: "status", state: "ended" });
     this.#viewers.clear();
+    this.#lastStatus = undefined;
+    this.#latestFrame = undefined;
     try {
       await this.#pending?.catch(() => {});
       await this.#inputTail.catch(() => {});

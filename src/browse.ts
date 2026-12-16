@@ -667,9 +667,10 @@ export class BrowsePage {
         break;
       case "down": {
         const button = event.button ?? "left";
+        const prevButtons = this.#buttons;
         this.#buttons |= mouseButtons(button);
         await this.#relay.cdp(tab, "Input.dispatchMouseEvent", {
-          type: "mouseMoved", x: event.x, y: event.y, buttons: this.#buttons,
+          type: "mouseMoved", x: event.x, y: event.y, buttons: prevButtons,
         });
         await this.#relay.cdp(tab, "Input.dispatchMouseEvent", {
           type: "mousePressed", x: event.x, y: event.y, button, clickCount: event.clickCount ?? 1, buttons: this.#buttons,

@@ -31,6 +31,12 @@ let pendingBlob: Blob | undefined;
 let decoding = false;
 let lastControl = "";
 
+function sendAck(ws: WebSocket | undefined) {
+  if (ws && ws === socket && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: "ack" }));
+  }
+}
+
 function closeSocket() {
   if (reconnectTimer !== undefined) {
     clearTimeout(reconnectTimer);
@@ -43,7 +49,7 @@ function closeSocket() {
   if (current && current.readyState <= WebSocket.OPEN) current.close();
 }
 
-async function pumpFrames() {
+async function pumpFrames(ws: WebSocket) {
   if (decoding) return;
   decoding = true;
   try {
@@ -51,18 +57,20 @@ async function pumpFrames() {
       const blob = pendingBlob;
       pendingBlob = undefined;
       const bitmap = await createImageBitmap(blob).catch(() => undefined);
-      if (!bitmap) continue;
-      const canvas = screen();
-      const ctx = canvas?.getContext("2d");
-      if (canvas && ctx) {
-        ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-        setOverlay("");
+      if (bitmap) {
+        const canvas = screen();
+        const ctx = canvas?.getContext("2d");
+        if (canvas && ctx) {
+          ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+          setOverlay("");
+        }
+        bitmap.close();
       }
-      bitmap.close();
+      sendAck(ws);
     }
   } finally {
     decoding = false;
-    if (pendingBlob) void pumpFrames();
+    if (pendingBlob && socket === ws) void pumpFrames(ws);
   }
 }
 
@@ -71,10 +79,11 @@ type ServerMessage =
   | { type: "clipboard"; text: string }
   | { type: "inputError" };
 
-function handleMessage(canvas: HTMLCanvasElement, data: unknown) {
+function handleMessage(canvas: HTMLCanvasElement, ws: WebSocket, data: unknown) {
   if (data instanceof Blob) {
+    if (pendingBlob) sendAck(ws);
     pendingBlob = data;
-    void pumpFrames();
+    void pumpFrames(ws);
     return;
   }
   if (typeof data !== "string") return;
@@ -140,7 +149,7 @@ function connect() {
   ws.addEventListener("message", event => {
     const active = screen();
     if (socket !== ws || !active || active.dataset.session !== session) return;
-    handleMessage(active, event.data);
+    handleMessage(active, ws, event.data);
   });
   ws.addEventListener("close", () => {
     if (socket !== ws) return;
@@ -219,9 +228,23 @@ function mouseButton(button: number) {
 }
 
 let pointerDown = false;
+let activeButton: "left" | "middle" | "right" = "left";
+let activeClickCount = 1;
+let lastClickAt = 0;
+let lastClickX = 0;
+let lastClickY = 0;
+let lastClickButton: "left" | "middle" | "right" = "left";
 let lastMoveAt = 0;
 let pendingMove: { canvas: HTMLCanvasElement; x: number; y: number } | undefined;
 let moveTimer: number | undefined;
+
+function cancelPendingMove() {
+  if (moveTimer !== undefined) {
+    clearTimeout(moveTimer);
+    moveTimer = undefined;
+  }
+  pendingMove = undefined;
+}
 
 function flushMove() {
   moveTimer = undefined;
@@ -235,19 +258,33 @@ function flushMove() {
 document.addEventListener("pointerdown", event => {
   const canvas = screen();
   if (!canvas?.dataset.control || event.target !== canvas) return;
+  cancelPendingMove();
   canvas.focus({ preventScroll: true });
+  const pos = point(canvas, event);
+  const button = mouseButton(event.button);
+  const now = performance.now();
+  if (now - lastClickAt < 450 && button === lastClickButton && Math.hypot(pos.x - lastClickX, pos.y - lastClickY) <= 8) {
+    activeClickCount = Math.min(3, activeClickCount + 1);
+  } else {
+    activeClickCount = 1;
+  }
+  lastClickAt = now;
+  lastClickX = pos.x;
+  lastClickY = pos.y;
+  lastClickButton = button;
+  activeButton = button;
   pointerDown = true;
   try {
     canvas.setPointerCapture(event.pointerId);
   } catch {
     pointerDown = true;
   }
-  const clickCount = Math.max(1, Math.min(3, event.detail || 1));
-  sendInput(canvas, { type: "down", ...point(canvas, event), button: mouseButton(event.button), clickCount });
+  sendInput(canvas, { type: "down", ...pos, button, clickCount: activeClickCount });
 });
 
 document.addEventListener("pointerup", event => {
   const canvas = screen();
+  cancelPendingMove();
   if (!pointerDown || !canvas?.dataset.control) {
     pointerDown = false;
     return;
@@ -258,28 +295,35 @@ document.addEventListener("pointerup", event => {
   } catch {
     pointerDown = false;
   }
-  const clickCount = Math.max(1, Math.min(3, event.detail || 1));
-  sendInput(canvas, { type: "up", ...point(canvas, event), button: mouseButton(event.button), clickCount });
+  const button = mouseButton(event.button);
+  sendInput(canvas, { type: "up", ...point(canvas, event), button, clickCount: activeClickCount });
+});
+
+document.addEventListener("pointercancel", event => {
+  const canvas = screen();
+  cancelPendingMove();
+  if (!pointerDown) return;
+  pointerDown = false;
+  if (canvas?.dataset.control) {
+    sendInput(canvas, { type: "up", ...point(canvas, event), button: activeButton, clickCount: activeClickCount });
+  }
 });
 
 document.addEventListener("pointermove", event => {
   const canvas = screen();
   if (!canvas?.dataset.control || (event.target !== canvas && !pointerDown)) return;
   const pos = point(canvas, event);
+  const interval = pointerDown ? 32 : 60;
   const now = performance.now();
-  if (now - lastMoveAt >= 32) {
-    if (moveTimer !== undefined) {
-      clearTimeout(moveTimer);
-      moveTimer = undefined;
-    }
-    pendingMove = undefined;
+  if (now - lastMoveAt >= interval) {
+    cancelPendingMove();
     lastMoveAt = now;
     sendInput(canvas, { type: "move", x: pos.x, y: pos.y });
     return;
   }
   pendingMove = { canvas, x: pos.x, y: pos.y };
   if (moveTimer === undefined) {
-    moveTimer = window.setTimeout(flushMove, 32 - (now - lastMoveAt));
+    moveTimer = window.setTimeout(flushMove, interval - (now - lastMoveAt));
   }
 });
 

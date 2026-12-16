@@ -111,6 +111,7 @@ async function body(req: IncomingMessage, limit = 8192) {
 
 const input = z.strictObject({ name: profileName, control: z.uuid(), event: inputEvent });
 const streamInput = z.strictObject({ control: z.uuid(), event: inputEvent });
+const streamAck = z.strictObject({ type: z.literal("ack") });
 
 async function dashboard(registry: Registry, owner: string, req: IncomingMessage, res: ServerResponse) {
   const url = new URL(req.url ?? "/", "http://localhost");
@@ -260,21 +261,44 @@ export async function serve(registry: Registry, gate: Gate, ports = { mcp: 0, da
           if (!profile || !session || profile.session !== session) return reject(404);
           const ws = acceptWebSocket(req, socket, head, 131_072);
           if (!ws) return reject(400);
+          const maxInFlight = 2;
           let queuedFrame: Buffer | undefined;
+          let ackMode = false;
+          let inFlight = 0;
+          let ackTimer: NodeJS.Timeout | undefined;
+          const clearAckTimer = () => {
+            if (ackTimer) {
+              clearTimeout(ackTimer);
+              ackTimer = undefined;
+            }
+          };
+          const sendFrame = (frame: Buffer) => {
+            queuedFrame = undefined;
+            if (!ws.sendBinary(frame)) return;
+            if (!ackMode) return;
+            inFlight++;
+            if (!ackTimer) {
+              ackTimer = setTimeout(() => {
+                ackTimer = undefined;
+                inFlight = 0;
+                if (queuedFrame && !ws.closed && ws.bufferedBytes() <= 262_144) {
+                  sendFrame(queuedFrame);
+                }
+              }, 1500);
+              ackTimer.unref();
+            }
+          };
           const pushFrame = (frame: Buffer) => {
             if (ws.closed) return;
-            if (ws.bufferedBytes() > 262_144) {
+            if (ws.bufferedBytes() > 262_144 || (ackMode && inFlight >= maxInFlight)) {
               queuedFrame = frame;
               return;
             }
-            queuedFrame = undefined;
-            ws.sendBinary(frame);
+            sendFrame(frame);
           };
           ws.onDrain(() => {
-            if (queuedFrame && !ws.closed && ws.bufferedBytes() <= 262_144) {
-              const frame = queuedFrame;
-              queuedFrame = undefined;
-              ws.sendBinary(frame);
+            if (queuedFrame && !ws.closed && ws.bufferedBytes() <= 262_144 && (!ackMode || inFlight < maxInFlight)) {
+              sendFrame(queuedFrame);
             }
           });
           let unsubscribe: (() => void) | undefined;
@@ -297,12 +321,24 @@ export async function serve(registry: Registry, gate: Gate, ports = { mcp: 0, da
           ping.unref();
           ws.onMessage((opcode, data) => {
             if (opcode !== 0x1) return;
-            let parsed: z.infer<typeof streamInput>;
+            let raw: unknown;
             try {
-              parsed = streamInput.parse(JSON.parse(data.toString("utf8")));
+              raw = JSON.parse(data.toString("utf8"));
             } catch {
               return;
             }
+            if (streamAck.safeParse(raw).success) {
+              ackMode = true;
+              if (inFlight > 0) inFlight--;
+              if (inFlight === 0) clearAckTimer();
+              if (queuedFrame && !ws.closed && ws.bufferedBytes() <= 262_144 && inFlight < maxInFlight) {
+                sendFrame(queuedFrame);
+              }
+              return;
+            }
+            const parsedResult = streamInput.safeParse(raw);
+            if (!parsedResult.success) return;
+            const parsed = parsedResult.data;
             void profile.input(parsed.control, parsed.event).then(result => {
               if (result?.clipboard !== undefined && !ws.closed) {
                 ws.sendText(JSON.stringify({ type: "clipboard", text: result.clipboard }));
@@ -313,6 +349,7 @@ export async function serve(registry: Registry, gate: Gate, ports = { mcp: 0, da
           });
           ws.onClose(() => {
             clearInterval(ping);
+            clearAckTimer();
             queuedFrame = undefined;
             unsubscribe?.();
             unsubscribe = undefined;
