@@ -20,14 +20,24 @@ export function pageLoading(): Loading | undefined {
   const emptyText = /^(?:(?:there(?:['’]s| is| are) |you(?:['’]ve| have) )?(?:currently )?(?:no|nothing)\b.*(?:yet|found|available|here|data|activity|history|to (?:show|display|see)|s)|you (?:do not|don['’]t|have not|haven['’]t)\b.*\b(?:any|yet)\b.*|.{1,40} (?:is|are) empty)$/i;
   const outside = "nav, header, footer, aside, [role=navigation], [role=banner], [role=contentinfo], [role=complementary]";
   const records = "td, li, article, [role=cell], [role=gridcell], [role=listitem], [role=article]";
+  const sideColumns = (element: Element, region: Element) => {
+    const columns: HTMLElement[] = [];
+    for (let pane = element; pane !== region && pane.parentElement; pane = pane.parentElement) {
+      const main = pane.getBoundingClientRect();
+      for (const item of pane.parentElement.children) {
+        const side = item.getBoundingClientRect();
+        if (item instanceof HTMLElement && (side.right <= main.left + 1 || side.left >= main.right - 1) &&
+          side.height >= innerHeight / 2 && side.width > 0 && side.width * 2 <= main.width) columns.push(item);
+      }
+    }
+    return columns;
+  };
   const sparse = (element: Element) => {
     const region = element.closest<HTMLElement>("main, [role=main], [role=dialog], dialog") ?? document.body;
-    const skipped = [...region.querySelectorAll<HTMLElement>(outside)].filter(item => {
-      const outer = item.parentElement?.closest(outside);
-      return !outer || !region.contains(outer);
-    });
+    const aside = new Set([...region.querySelectorAll<HTMLElement>(outside), ...sideColumns(element, region)]);
+    const skipped = [...aside].filter(item => ![...aside].some(outer => outer !== item && outer.contains(item)));
     return region.innerText.length - skipped.reduce((sum, item) => sum + item.innerText.length, 0) < 600 &&
-      [...region.querySelectorAll(records)].every(item => item.contains(element) || item.closest(outside) || blank(item));
+      [...region.querySelectorAll(records)].every(item => item.contains(element) || skipped.some(outer => outer.contains(item)) || blank(item));
   };
   let provisional: Loading | undefined;
   while (text.nextNode()) {

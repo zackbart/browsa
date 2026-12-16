@@ -93,9 +93,9 @@ export async function heliumSite(t: TestContext, hosts: string[], pages: Record<
     const body = await response.text();
     return JSON.parse(/^data: (.+)$/m.exec(body)?.[1] ?? body).result.content as Block[];
   }
-  async function call(name: string, args: object, error = false) {
+  async function call(name: string, args: object, error: boolean | "any" = false) {
     const result = JSON.parse((await blocks(name, args))[0]!.text!) as Result;
-    assert.equal(Boolean(result.error), error, JSON.stringify(result));
+    if (error !== "any") assert.equal(Boolean(result.error), error, JSON.stringify(result));
     return result;
   }
   const refOf = (page: Result, label: string) => {

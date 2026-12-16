@@ -5,7 +5,20 @@ import { heliumSite, identity } from "./helium-site.ts";
 
 const hosts = ["app.test", "idp.test", "outside.test"];
 
+const sidebar = `<div style="width:240px;flex:none;height:100vh;overflow:auto">${"<div><a href='#'>Regional warehouse shortcut</a></div>".repeat(40)}</div>`;
+
 const pages: Record<string, string> = {
+  "app.test/parcels": `<title>Parcels</title><div style="display:flex">${sidebar}${sidebar}<div style="flex:1"><div>Parcels</div><div id="rows">No parcels in transit yet</div></div></div>
+    <script>setTimeout(()=>{rows.innerHTML=[1,2,3,4,5].map(n=>'<div>Parcel '+n+'</div>').join('')},3300)</script>`,
+  ...Object.fromEntries(["return-1", "refresh", "spin"].map(next => [`app.test/desk-${next}`, `<title>Desk</title><h1>Desk</h1><p>Signed out</p>
+    <button onclick="window.open('https://idp.test/${next}','_blank','width=420,height=520')">Continue with SSO</button>
+    <script>addEventListener('message',()=>setTimeout(()=>location.replace('/${next}'),${next === "refresh" ? 400 : 0}))</script>`])),
+  ...Object.fromEntries(["return-1", "refresh", "spin"].map(next => [`idp.test/${next}`, `<title>Choose</title><h1>Choose</h1>
+    <button onclick="fetch('/approve-${next}',{method:'POST',keepalive:true});opener.postMessage('done','*');setTimeout(()=>window.close(),50)">Approve</button>`])),
+  ...Object.fromEntries([1, 2, 3, 4, 5].map(n => [`app.test/return-${n}`, `<title>Returning</title><p>Returning</p>
+    <script>setTimeout(()=>location.replace('/${n === 5 ? "refresh" : `return-${n + 1}`}'),60)</script>`])),
+  "app.test/refresh": "<title>Desk</title><h1>Welcome to the desk</h1><button>Log out</button>",
+  "app.test/spin": "<title>Returning</title><p>Returning</p><script>setTimeout(()=>location.replace('/spin'),40)</script>",
   "app.test/": `<title>App</title><main><h1>App</h1><p id="state">Signed out</p>
     <button onclick="fetch('/write',{method:'POST'});document.getElementById('state').textContent='Written'">Write</button>
     <a href="/report-a" target="_blank">Open report</a>
@@ -202,6 +215,35 @@ test("popups follow their opener and unfinished pages stay uncertain through Hel
     page = (await at(page, "/prompt", { text: "Two-step verification" }, true)).result;
     assert.equal(page.outcome?.state, "challenge");
     app = await run(page, { navigate: "https://app.test/" });
+  });
+
+  await t.test("an empty pane beside dense sidebars cannot prove absence before its rows arrive", async () => {
+    const early = await run(app, { navigate: "https://app.test/parcels", expect: { absent: "Parcel 3" } }, true);
+    assert.equal(early.loading, "empty state may be provisional");
+    assert.match(early.error ?? "", /cannot verify absence while the page is loading/);
+    const rows = await run(early, { waitFor: { text: "Parcel 5" }, expect: { text: "Parcel 3" } });
+    assert.equal(rows.loading, undefined);
+    app = rows;
+  });
+
+  await t.test("a self-closed popup recovers while its opener redirects, without repeating the action", async () => {
+    for (const next of ["return-1", "refresh"]) {
+      const desk = await run(app, { navigate: `https://app.test/desk-${next}` });
+      const popup = await run(desk, { steps: [click(desk, "button Continue with SSO")] });
+      app = (await timed(`redirecting opener ${next}`, () => run(popup, { steps: [click(popup, "button Approve")] }))).result;
+      assert.match(app.view ?? "", /Welcome to the desk/);
+      assert.match(app.notice ?? "", /Returned to its opener/);
+      assert.deepEqual(posts.splice(0), [`/approve-${next}`]);
+    }
+    const desk = await run(app, { navigate: "https://app.test/desk-spin" });
+    const popup = await run(desk, { steps: [click(desk, "button Continue with SSO")] });
+    const start = performance.now();
+    const spun = await call("run", { session: popup.session, revision: popup.revision, steps: [click(popup, "button Approve")] }, "any");
+    t.diagnostic(`endlessly redirecting opener: ${(performance.now() - start).toFixed(0)} ms, ${spun.error ?? "observed"}`);
+    assert.ok(performance.now() - start < 12_000);
+    assert.equal(spun.completed, 1);
+    assert.deepEqual(posts.splice(0), ["/approve-spin"]);
+    app = await run(await call("run", { session: spun.session }, "any"), { tab: { open: "https://app.test/" } });
   });
 
   await t.test("a popup outside a restricted profile is announced and never followed", async () => {

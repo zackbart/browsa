@@ -1,6 +1,6 @@
 # Browsa
 
-Persistent browsers for agents over MCP: Aside's agent workflow on a server. Source of truth. Local checks only: no CI, releases or tags.
+Persistent browsers for agents over MCP. Source of truth. Local checks only: no CI, releases or tags.
 
 ## Drive the browser
 
@@ -15,20 +15,21 @@ Use page JavaScript for observation only — never DOM value assignment, scripte
 - [x] Durability: restarts keep cookies and sanitized paths; SIGKILL recovers without replay.
 - [x] Exclusive leases, live reattach, safe `profiles` metadata, 30m challenge/handback hold. Disk file transfer (`scripts/file.ts`, staged UUID uploads, metadata-only `download:{ref}`), cross-profile isolation.
 - [x] Live compose deploy with `--watch` worker, CF Access and OAuth discovery. **Live still runs `f1f8e4b`**, without `(local)` items.
-- [x] Popups (local): one your action opens becomes current; its opener returns on close. Popups stop the batch; several or untrusted are only announced.
-- [x] Readiness (local): bounded waits for blank shells, busy regions, loading/status text, empty tables and sparse empty states (provisional for 5s). `loading` never proves absence. `maxChars` 1000–24000.
+- [x] Popups (local): one your action opens becomes current; its opener returns on close. Only observation retries (5s) while it redirects. Popups stop the batch; several or untrusted are announced.
+- [x] Readiness (local): bounded waits for blank shells, busy regions, loading/status text, empty tables and sparse empty states (provisional 5s; sidebars ignored). `loading` never proves absence. `maxChars` 1000–24000.
 - [x] Conservative sign-in verdicts (local): weak or conflicting evidence is `uncertain`.
-- [x] `screenshot`, `dialog` and document status (local): status is re-read after tab switches and late navigation. HTTP ≥400 never verifies `expect`.
-- [x] Synthetic blind trials (local, CLI-driven): two randomized runs, each independently scored 12/12, zero silent wrong answers, zero duplicate or unrequested writes. Retest: 103 calls, 5 min, 6 tool and 3 client errors recovered, provisional-empty warning heeded. Sandboxed Helium 20/20.
-- [x] Three real read-only Google tasks passed before the last two signal fixes, not on this exact revision. No other real dashboards rerun.
-- [ ] **Next proof**: native T3 MCP use of this revision (unproven).
-- [ ] Then: live CF Access OAuth revocation with a disposable OAuth client (unproven).
+- [x] `screenshot`, `dialog` and document status (local): re-read after tab switches and late navigation. HTTP ≥400 never verifies `expect`.
+- [x] Blind trials (earlier candidate): 12/12 twice, no duplicate writes.
+- [x] Live read-only on `2391bb3`: 3/3 SaaS checks, one login each. Both SSO popups returned but needed another observation; one page was falsely empty twice. Fixed (offline proof). Live Google: earlier candidate.
+- [x] Native T3 agent on `2391bb3` via temporary stdio bridge, offline: popup login, board lookup, chart; 10 tools, no retries.
+- [ ] **Next proof**: the two fixes on real sites.
+- [ ] Live CF Access OAuth sign-in and revocation, disposable client.
 
 No automatic rollout.
 
 ## Limitations
 
-- Readiness and sign-in verdicts are heuristics. Empty states can be wrong even after 5s; late data with no visible loading signal is undetectable.
+- Readiness and sign-in verdicts are heuristics. Empty states can be wrong even after 5s; late data without a loading signal is undetectable. Slow openers can be stale.
 - One Linux x86-64 container, ≤9 Helium relays sharing one OS user and Xvfb display.
 - First in-tab navigation after launch can take ~11s.
 - Cookies/`localStorage` unflushed at SIGKILL may be lost.
@@ -59,6 +60,6 @@ On the host: `node scripts/deadbolt.ts /private/rules.json --watch`. Private rul
 
 ## Run
 
-Linux, Node 24.12+, pinned pnpm, Xvfb, xauth, Chromium deps. `pnpm install --frozen-lockfile`, `pnpm exec playwright-core install --no-shell chromium`, `pnpm run check`, `pnpm run bench`. Sandboxed Helium: run the image with `compose.yaml`'s security options, `test` and `scripts` mounted read-only, no data volume: `xvfb-run -a node --test --test-concurrency=1 test/helium{,-page,-popup,-workflow}.ts`.
+Linux, Node 24.12+, pinned pnpm, Xvfb, xauth, Chromium deps. `pnpm install --frozen-lockfile`, `pnpm exec playwright-core install --no-shell chromium`, `pnpm run check`, `pnpm run bench`. Sandboxed Helium: run the image with `compose.yaml`'s security options, `test` and `scripts` mounted read-only, no data volume: `xvfb-run -a node --test --test-concurrency=1 test/helium-{page,popup,workflow}.ts`. `helium.ts` needs internet.
 
 Configure Cloudflare Access apps for dashboard (7318) and MCP (7317) via `BROWSA_ACCESS` JSON (`team`, `owner`, `dashboard`, `mcp`). Idle limits: 10m agent, 30m human/challenge/handback.

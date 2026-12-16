@@ -1113,7 +1113,16 @@ test("provisional text is recognized by meaning while settled, dense and unrelat
   const browser = await chromium.launch({ headless: false, chromiumSandbox: true });
   t.after(() => browser.close());
   const page = await browser.newPage();
+  const column = (items: string, style = "width:220px;height:100vh") => `<div style="flex:none;overflow:auto;${style}">${items}</div>`;
+  const links = column("<ul>" + "<li><a href='#'>Regional warehouse shortcut</a></li>".repeat(40) + "</ul>");
+  const beside = (pane: string, ...columns: string[]) => `<div style="display:flex">${columns.join("")}<div style="flex:1">${pane}</div></div>`;
   const cases: [string, string | undefined, boolean?][] = [
+    [beside("<h2>Parcels</h2><div>No parcels in transit yet</div>", links, links), "empty state may be provisional", true],
+    [`<main>${beside("<div>No parcels in transit yet</div>", links)}</main>`, "empty state may be provisional", true],
+    [beside(`<div>No parcels in transit yet</div>${"<p>Depot capacity is normal today.</p>".repeat(30)}`, links), undefined],
+    [beside("<div>No parcels delayed yet</div><ul><li>Parcel 1</li></ul>", links), undefined],
+    [beside("<div>No parcels delayed yet</div>", column("<ul><li>Parcel 1</li></ul>", "width:220px;height:200px")), undefined],
+    [beside("<div>Parcel 1</div><div style='display:none'>Loading parcels…</div><div hidden>No parcels yet</div>", links), undefined],
     ["<p>Checking…</p>", "status text", false],
     ["<main><h1>Invoices</h1><span>Fetching your invoices...</span></main>", "status text", false],
     ["<table><tr><td>mail.example.test</td><td>Verifying…</td></tr></table>", "status text", true],

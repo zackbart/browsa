@@ -25,6 +25,7 @@ export const maxChars = z.int().min(1000).max(24000)
 const LOADING_WAIT_MS = 2500;
 const PLACEHOLDER_MS = 5000;
 const CLICK_EFFECT_MS = 1200;
+const OBSERVE_RETRY_MS = 5000;
 const RECENT_SECRET_MS = 10 * 60_000;
 const MAX_DIALOG_CHARS = 500;
 const ref = z.string().regex(/^\d+\.\d+$/);
@@ -296,6 +297,10 @@ export class Tab {
       signal?.throwIfAborted();
       if (generation !== this.#generation || !this.trusted) throw new Error("Page changed during observation.");
       const shape = createHash("sha256").update(JSON.stringify(raw.tree)).digest("base64");
+      if (this.page instanceof BrowsePage && this.page.returned) {
+        this.page.returned = false;
+        this.#clickedFrom = shape;
+      }
       const elapsed = Date.now() - this.#changedAt;
       if (loading?.text !== this.#settledEmpty) this.#settledEmpty = undefined;
       if (elapsed >= PLACEHOLDER_MS) this.#settledEmpty = loading?.text;
@@ -451,13 +456,17 @@ export class Tab {
   }
 
   async #observeAfterRun(mode: ViewMode = "full", offset = 0, find?: string, signal?: AbortSignal, check?: ObserveCheck) {
-    try {
-      return await this.observe(mode, offset, find, signal, check);
-    } catch (error) {
-      if (signal?.aborted || !this.trusted) throw error;
-      if (!(this.page instanceof BrowsePage)) await this.page.waitForLoadState("domcontentloaded", { timeout: 2500 }).catch(() => {});
-      if (signal?.aborted || !this.trusted) throw error;
-      return this.observe(mode, offset, find, signal, check);
+    const deadline = Date.now() + OBSERVE_RETRY_MS;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await this.observe(mode, offset, find, signal, check);
+      } catch (error) {
+        const stop = () => signal?.aborted || !this.trusted || this.page.isClosed();
+        if (stop() || error instanceof TabClosedError || (attempt > 1 && Date.now() >= deadline)) throw error;
+        await delay(100, undefined, signal ? { signal } : {});
+        if (!(this.page instanceof BrowsePage)) await this.page.waitForLoadState("domcontentloaded", { timeout: 2500 }).catch(() => {});
+        if (stop()) throw error;
+      }
     }
   }
 

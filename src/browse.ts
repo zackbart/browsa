@@ -41,6 +41,7 @@ export class BrowsePage {
   #tabNews: string[] = [];
   #moved = false;
   #paused = false;
+  returned = false;
   #listing = 0;
   #listed = 0;
   onNavigation = () => {};
@@ -136,6 +137,7 @@ export class BrowsePage {
     this.#popups = [];
     this.#moved = true;
     this.#paused = false;
+    this.returned = false;
     this.#update(url, true);
   }
 
@@ -179,8 +181,9 @@ export class BrowsePage {
     if (current) return { tabs, current };
     const opener = this.#openOpener(tabs);
     if (!opener) throw new TabClosedError('The current tab closed and has no open opener. Use tab: "list" to choose another.');
-    this.#tabNews.push(`Popup ${this.#tab} closed. Returned to its opener, tab ${opener.tab}.`);
+    this.#tabNews.push(`Popup ${this.#tab} closed. Returned to its opener, tab ${opener.tab}, which may still be updating.`);
     this.#switch(opener.tab, opener.url);
+    this.returned = true;
     return { tabs, current: opener };
   }
 
