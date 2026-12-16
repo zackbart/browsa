@@ -2,6 +2,7 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { httpsOrigin, secretField, secretItem } from "../src/credentials.ts";
 
@@ -24,7 +25,11 @@ const ruleSchema = z.strictObject({
 
 const rulesSchema = z.array(ruleSchema);
 
+const sharedSocket = process.env.BROWSA_SECRET_SOCKET || undefined;
+const localConnector = fileURLToPath(new URL("../src/connector.ts", import.meta.url));
+
 function containerId() {
+  if (sharedSocket) return;
   const target = process.env.BROWSA_CONTAINER_NAME ?? "browsa-browsa-1";
   const container = execFileSync("docker", ["container", "inspect", "--format", "{{if .State.Running}}{{.Id}}{{end}}", target], {
     encoding: "utf8",
@@ -35,21 +40,28 @@ function containerId() {
   return container;
 }
 
-function deliver(container: string, id: string, origin?: string, reason?: string) {
+function connector(container: string | undefined): [command: string, args: string[]] {
+  return container
+    ? ["docker", ["exec", "-i", container, "node", "src/connector.ts"]]
+    : [process.execPath, [localConnector]];
+}
+
+function deliver(container: string | undefined, id: string, origin?: string, reason?: string) {
   const value = origin ? process.env.BROWSA_SECRET : undefined;
   const effectiveReason = reason ?? (origin && !value ? "vault_failed" : undefined);
   if (effectiveReason) process.stderr.write("Secret fill refused (" + effectiveReason + ").\n");
   const secret = origin && value ? { origin, value } : undefined;
-  const result = spawnSync("docker", ["exec", "-i", container, "node", "src/connector.ts"], {
+  const [command, args] = connector(container);
+  const result = spawnSync(command, args, {
     input: JSON.stringify({ id, secret, reason: effectiveReason }) + "\n",
     stdio: ["pipe", "ignore", "ignore"],
     timeout: 3000,
-    env: { HOME: process.env.HOME, PATH: process.env.PATH },
+    env: { HOME: process.env.HOME, PATH: process.env.PATH, BROWSA_SECRET_SOCKET: sharedSocket },
   });
   if (result.status !== 0) process.exitCode = 1;
 }
 
-function authorize(container: string, line: string, file: string) {
+function authorize(container: string | undefined, line: string, file: string) {
   const { id, identity, profile, origin, item, field } = jobSchema.parse(JSON.parse(line));
   const deny = (reason: string) => deliver(container, id, undefined, reason);
   let parsed;
@@ -76,6 +88,7 @@ function authorize(container: string, line: string, file: string) {
       HOME: process.env.HOME,
       XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR,
       BROWSA_CONTAINER_NAME: container,
+      BROWSA_SECRET_SOCKET: sharedSocket,
       DEADBOLT_NO_UI: "1",
     },
   });
@@ -98,7 +111,7 @@ if (process.argv[2] === "deliver") {
   process.once("SIGTERM", stop);
   process.once("SIGINT", stop);
   do {
-    let container: string;
+    let container: string | undefined;
     try {
       container = containerId();
     } catch (error) {
@@ -106,7 +119,8 @@ if (process.argv[2] === "deliver") {
       await delay(2000, undefined, { signal: lifecycle.signal }).catch(() => {});
       continue;
     }
-    const watch = spawn("docker", ["exec", "-i", container, "node", "src/connector.ts", "watch"], {
+    const [command, args] = connector(container);
+    const watch = spawn(command, [...args, "watch"], {
       stdio: ["pipe", "pipe", "inherit"],
     });
     disconnect = () => {
