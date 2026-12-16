@@ -1,7 +1,7 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -23,12 +23,32 @@ async function stop(child: ChildProcess) {
     } catch {
       child.kill("SIGKILL");
     }
-  }, 4000);
+  }, 8000);
   try {
     await closed;
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function configureDownloads(profileDir: string, downloadsDir: string) {
+  const defaultDir = join(profileDir, "Default");
+  await mkdir(defaultDir, { recursive: true, mode: 0o700 });
+  const prefsPath = join(defaultDir, "Preferences");
+  let prefs: Record<string, unknown> = {};
+  try {
+    const parsed = JSON.parse(await readFile(prefsPath, "utf8")) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) prefs = parsed as Record<string, unknown>;
+  } catch {
+    prefs = {};
+  }
+  const existingDownload = prefs.download && typeof prefs.download === "object" && !Array.isArray(prefs.download)
+    ? prefs.download as Record<string, unknown> : {};
+  const existingSavefile = prefs.savefile && typeof prefs.savefile === "object" && !Array.isArray(prefs.savefile)
+    ? prefs.savefile as Record<string, unknown> : {};
+  prefs.download = { ...existingDownload, default_directory: downloadsDir, prompt_for_download: false };
+  prefs.savefile = { ...existingSavefile, default_directory: downloadsDir };
+  await writeFile(prefsPath, JSON.stringify(prefs), { mode: 0o600 });
 }
 
 type Tool = "status" | "tabs" | "navigate" | "emulate" | "snapshot" | "screenshot" |
@@ -42,6 +62,7 @@ type Reply = {
     tab?: number;
     tabs?: { tab: number; url: string; title: string }[];
     url?: string;
+    pending?: string;
     navigated?: boolean;
     status?: number;
     challenge?: { status: string; recommendation: string };
@@ -50,17 +71,31 @@ type Reply = {
   isError?: boolean;
 };
 
-export async function launchRelay(directory: string, sites: ReadonlySet<string>, signal: AbortSignal, onClose: (context: { close: () => Promise<void> }) => void) {
+export async function launchRelay(
+  directory: string,
+  sites: ReadonlySet<string> | undefined,
+  signal: AbortSignal,
+  onClose: (context: { close: () => Promise<void> }) => void,
+) {
   const available = ports.values().next().value;
   if (!available) throw new Error("All browser relays are in use");
   const port = available;
   ports.delete(port);
   const children: ChildProcess[] = [];
   let folder: string | undefined;
+  let downloads = "";
+  let uploads = "";
   let proxy: Awaited<ReturnType<typeof siteProxy>> | undefined;
   let closing: Promise<void> | undefined;
   let token: string | undefined;
-  const context = { call, close, diagnostics: () => proxy?.diagnostics(), isClosed: () => !!closing };
+  const context = {
+    call,
+    close,
+    get downloads() { return downloads; },
+    get uploads() { return uploads; },
+    diagnostics: () => proxy?.diagnostics(),
+    isClosed: () => !!closing,
+  };
   async function shutdown() {
     try {
       await Promise.allSettled(children.map(stop));
@@ -80,11 +115,14 @@ export async function launchRelay(directory: string, sites: ReadonlySet<string>,
     child.once("error", ended);
     child.once("exit", ended);
   }
-  async function call(name: Tool, args: Record<string, unknown> = {}, timeout = 10000) {
+  async function call(name: Tool, args: Record<string, unknown> = {}, timeout = 10000, callSignal?: AbortSignal) {
     if (closing || !token) throw new Error("Relay unavailable");
+    const requestSignal = callSignal
+      ? AbortSignal.any([callSignal, AbortSignal.timeout(timeout)])
+      : AbortSignal.timeout(timeout);
     const response = await fetch("http://127.0.0.1:" + port + "/tools/call", {
       method: "POST", headers: { authorization: "Bearer " + token, "content-type": "application/json" },
-      body: JSON.stringify({ name, arguments: args }), signal: AbortSignal.timeout(timeout),
+      body: JSON.stringify({ name, arguments: args }), signal: requestSignal,
     });
     const reply = await response.json() as Reply;
     if (!response.ok || reply.isError || !reply.content) throw new Error("Browser operation failed");
@@ -94,6 +132,10 @@ export async function launchRelay(directory: string, sites: ReadonlySet<string>,
   try {
     const startup = AbortSignal.any([signal, AbortSignal.timeout(25000)]);
     folder = await mkdtemp(join(tmpdir(), "browsa-"));
+    downloads = join(folder, "Downloads");
+    uploads = join(folder, "Uploads");
+    await mkdir(downloads, { recursive: true, mode: 0o700 });
+    await mkdir(uploads, { recursive: true, mode: 0o700 });
     const extension = join(folder, "extension");
     const home = join(folder, "relay");
     await cp("/opt/browse-extension", extension, { recursive: true });
@@ -129,9 +171,17 @@ export async function launchRelay(directory: string, sites: ReadonlySet<string>,
     await writeFile(pairing, JSON.stringify({ code, port }), { mode: 0o600 });
     startup.throwIfAborted();
     if (closing) throw new Error("Relay stopped");
+    const heliumDir = join(directory, "helium");
+    for (const dir of ["Sessions", "Sessions_Encrypted"]) {
+      await rm(join(heliumDir, "Default", dir), { recursive: true, force: true });
+    }
+    for (const stale of ["SingletonLock", "SingletonCookie", "SingletonSocket"]) {
+      await rm(join(heliumDir, stale), { force: true });
+    }
+    await configureDownloads(heliumDir, downloads);
     const browser = spawn("/opt/helium/helium", [
-      "--user-data-dir=" + join(directory, "helium"), "--load-extension=" + extension,
-      "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
+      "--user-data-dir=" + heliumDir, "--load-extension=" + extension,
+      "--restore-last-session", "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
       "--disable-quic", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
       "--proxy-server=" + proxy.url, "--proxy-bypass-list=<-loopback>;ws://127.0.0.1:" + port,
       "--window-size=1280,720", "about:blank",

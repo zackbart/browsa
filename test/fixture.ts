@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -91,6 +91,9 @@ const result = z.object({
   title: z.string().optional(),
   notice: z.string().optional(),
   recovered: z.enum(["live", "relaunch"]).optional(),
+  resumeDropped: z.enum(["query", "path"]).optional(),
+  refused: z.boolean().optional(),
+  uncertain: z.boolean().optional(),
   outcome: z.object({
     state: z.enum(["signed_in", "signed_out", "expired", "challenge", "uncertain"]),
     verified: z.boolean().optional(),
@@ -108,7 +111,23 @@ const result = z.object({
   total: z.number().optional(),
   closed: z.boolean().optional(),
   error: z.string().optional(),
+  downloads: z.array(z.object({ name: z.string(), size: z.number() })).optional(),
+  file: z.object({
+    name: z.string(),
+    size: z.number(),
+    offset: z.number().optional(),
+    nextOffset: z.number().optional(),
+    data: z.string().optional(),
+  }).optional(),
 });
+
+const profileSummary = z.array(z.strictObject({
+  name: z.string(),
+  sites: z.union([z.literal("any_https"), z.array(z.string())]),
+  state: z.enum(["idle", "starting", "busy", "handback", "human", "closing"]),
+  resumable: z.boolean(),
+  guidance: z.string().optional(),
+}));
 
 export function ref(view: string, label: string) {
   const match = view.split("\n").find(line => line.endsWith(label))?.match(/^\d+\.\d+/);
@@ -123,6 +142,13 @@ async function connect(url: URL, token: string) {
   }));
   return {
     close: () => client.close(),
+    async profiles() {
+      const response = await client.callTool({ name: "profiles", arguments: {} });
+      const content = response.content[0];
+      assert.ok(content?.type === "text");
+      assert.equal(Boolean(response.isError), false, content.text);
+      return profileSummary.parse(JSON.parse(content.text));
+    },
     async call(name: string, args: Record<string, unknown> = {}, error = false) {
       const response = await client.callTool({ name, arguments: args });
       const content = response.content[0];
@@ -190,7 +216,53 @@ export async function fixture(t: TestContext, idleMs?: number) {
       if (!hasValidCookie(request.headers.cookie)) {
         return response.writeHead(302, { location: "/login?expired=1" }).end();
       }
-      return response.end(`<!doctype html><title>Account</title><main><h1>Account overview</h1><button id="reserve">Reserve pass</button><output id="reserve-out">Reservations: ${reservations}</output><ul>${filler("Member benefit")}</ul><p>Member #4821</p><form method="post" action="/logout"><button type="submit">Sign out</button></form></main><script>document.getElementById("reserve").onclick=async()=>{const r=await fetch("/account/reserve",{method:"POST"});const d=await r.json();setTimeout(()=>{document.getElementById("reserve-out").textContent="Reservations: "+d.count;},300);};</script>`);
+      return response.end(`<!doctype html><title>Account</title><main><h1>Account overview</h1><p id="live-query">Query: ${parsed.search || "none"}</p><button id="reserve">Reserve pass</button><output id="reserve-out">Reservations: ${reservations}</output><a href="/report.bin" download>Download report</a><ul>${filler("Member benefit")}</ul><p>Member #4821</p><form method="post" action="/logout"><button type="submit">Sign out</button></form></main><script>document.getElementById("reserve").onclick=async()=>{const r=await fetch("/account/reserve",{method:"POST"});const d=await r.json();setTimeout(()=>{document.getElementById("reserve-out").textContent="Reservations: "+d.count;},300);};</script>`);
+    }
+    if (request.method === "POST" && parsed.pathname === "/upload-echo") {
+      const chunks: Buffer[] = [];
+      request.on("data", chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+      request.once("end", () => {
+        const raw = Buffer.concat(chunks);
+        const sha256 = createHash("sha256").update(raw).digest("hex");
+        response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ size: raw.length, sha256 }));
+      });
+      return;
+    }
+    if (parsed.pathname === "/big.bin") {
+      return response.writeHead(200, {
+        "Content-Type": "application/octet-stream",
+        "Content-Disposition": 'attachment; filename="big-1mib.bin"',
+      }).end(Buffer.alloc(1024 * 1024, 0x6b));
+    }
+    if (parsed.pathname === "/files-demo") {
+      return response.end(`<!doctype html><title>Files</title><main>
+        <h1>Files</h1>
+        <a href="/big.bin" download>Download 1 MiB</a>
+        <label>Attach file <input id="file-in" type="file"></label>
+        <output id="file-out">No upload</output>
+      </main>
+      <script>
+        document.getElementById("file-in").addEventListener("change", async event => {
+          const file = event.target.files[0];
+          if (!file) return;
+          const resp = await fetch("/upload-echo", { method: "POST", body: await file.arrayBuffer() });
+          const data = await resp.json();
+          document.getElementById("file-out").textContent = "Uploaded " + file.name + " " + data.size + " " + data.sha256;
+        });
+      </script>`);
+    }
+    if (parsed.pathname === "/settings") {
+      return response.end(`<!doctype html><title>Security &amp; 2FA</title><main><nav><a href="/settings">Security &amp; 2FA</a></nav><h1>Security &amp; 2FA</h1><p>Manage two-factor authentication and MFA devices.</p><button>Sign out</button></main>`);
+    }
+    if (parsed.pathname === "/inbox") {
+      return response.end(`<!doctype html><title>Inbox</title><main><h1>Inbox</h1><table><tbody><tr><td>Your verification code is 482913</td><td>You were signed out on iPhone</td></tr></tbody></table></main>`);
+    }
+    if (parsed.pathname === "/report.bin") {
+      if (!hasValidCookie(request.headers.cookie)) return response.writeHead(401).end();
+      return response.writeHead(200, {
+        "Content-Type": "application/octet-stream",
+        "Content-Disposition": 'attachment; filename="report.bin"',
+      }).end(Buffer.alloc(96 * 1024, 0x42));
     }
     if (parsed.pathname === "/regal-like") {
       return response.end(`<!doctype html><title>Rewards</title><main><h1>My Rewards</h1><ul>${filler("Public showtime")}</ul><button>Log in</button></main>`);
@@ -214,6 +286,30 @@ export async function fixture(t: TestContext, idleMs?: number) {
       return response.end(`<!doctype html><title>Search results</title><h1>Results for ${q} (${status})</h1><a href="/search">Back to search</a>`);
     }
     if (request.url === "/orders") return response.end(ordersPage);
+    if (parsed.pathname === "/otp-echo") {
+      return response.end(`<!doctype html><title>Verify</title><main>
+        <h1>Verify account</h1>
+        <form method="post" action="/otp-echo">
+          <label>Password <input id="echo-pass" type="password" name="password"></label>
+          <label>Verification code <input id="echo-otp" type="text" autocomplete="one-time-code" name="code"></label>
+          <span id="fail-wrap"><label>Failing code <input id="fail-otp" type="text" autocomplete="one-time-code" name="fail_code"></label></span>
+          <label>ZIP code <input id="zip" type="text" inputmode="numeric" name="zip"></label>
+        </form>
+        <output id="echo-out">Ready</output>
+        <button id="arm-fail" type="button" onclick="const w=document.getElementById('fail-wrap');w.inert=true;document.getElementById('fail-otp').value='814';document.getElementById('echo-out').textContent='Failed fill echo 814209';">Prepare failing field</button>
+        <button id="clear-btn" type="button" onclick="document.getElementById('fail-wrap').inert=false;for(const i of document.querySelectorAll('input'))i.value='';document.getElementById('echo-out').textContent='Cleared';document.title='Cleared';">Clear</button>
+        <a href="/next">Continue</a>
+      </main>
+      <script>
+        for (const id of ["echo-pass", "echo-otp"]) {
+          document.getElementById(id).addEventListener("input", event => {
+            const val = event.target.value;
+            document.getElementById("echo-out").textContent = "Echoed " + val;
+            document.title = "Echo " + val;
+          });
+        }
+      </script>`);
+    }
     response.end(request.url === "/next" ? "<!doctype html><title>Next page</title><h1>Arrived</h1>" : page);
   });
   site.listen(0, "127.0.0.1");

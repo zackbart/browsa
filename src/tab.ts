@@ -1,10 +1,17 @@
-import { LoginStatus } from "./signin.ts";
-import type { ResolveLogin } from "./credentials.ts";
 import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import type { Page } from "playwright-core";
-import { BrowsePage } from "./browse.ts";
 import { z } from "zod";
-import { type Expect, expectSpec, reusablePath, verificationError } from "./state.ts";
+import { BrowsePage, PreInputError } from "./browse.ts";
+import type { ResolveSecret } from "./credentials.ts";
+import {
+  listDownloads, MAX_FILE_BYTES, MAX_UPLOAD_BASE64, readDownloadChunk,
+  resolveStagedUpload, snapshotDownloads, waitForNewDownload,
+  type DownloadChunk, type DownloadEntry,
+} from "./files.ts";
+import { allowedUrl, resolveTargetUrl } from "./network.ts";
+import { hasVisibleSecretInput, inspectSecretField, performSecretFill, secretInput, SecretRedactor, type SecretCheck } from "./secret.ts";
+import { type Expect, expectSpec, sanitizeResumeTarget, verificationError } from "./state.ts";
 import { type SignalContext, View, type ViewMode } from "./view.ts";
 
 export const viewMode = z.enum(["full", "controls", "changes"]);
@@ -15,26 +22,57 @@ const key = z.enum([
   "ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight",
   "Backspace", "Delete", "Home", "End", "PageDown", "PageUp", "Space",
 ]);
-const step = z.discriminatedUnion("action", [
-  z.strictObject({ action: z.literal("upload"), ref, name: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,119}$/),
-    data: z.base64().max(43692).refine(value => Buffer.byteLength(value, "base64") <= 32768) }),
+const scrollStep = z.strictObject({
+  action: z.literal("scroll"),
+  ref: ref.optional(),
+  deltaY: z.number().min(-4000).max(4000).optional(),
+  deltaX: z.number().min(-4000).max(4000).optional(),
+  to: z.enum(["top", "bottom"]).optional(),
+}).superRefine((value, ctx) => {
+  if (value.ref === undefined && value.deltaY === undefined && value.deltaX === undefined && value.to === undefined) {
+    ctx.addIssue({ code: "custom", message: "scroll requires at least one of ref, deltaX, deltaY, or to." });
+  }
+  if (value.to !== undefined && value.deltaY !== undefined) {
+    ctx.addIssue({ code: "custom", message: "scroll cannot combine to with deltaY." });
+  }
+});
+
+const step = z.union([
+  z.strictObject({
+    action: z.literal("upload"),
+    ref,
+    file: z.uuid(),
+  }),
+  z.strictObject({
+    action: z.literal("upload"),
+    ref,
+    name: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,119}$/),
+    data: z.base64().max(MAX_UPLOAD_BASE64).refine(value => Buffer.byteLength(value, "base64") <= MAX_FILE_BYTES, "File exceeds 2 MiB limit."),
+  }),
   z.strictObject({ action: z.literal("fill"), ref, value: z.string().max(2048) }),
+  z.strictObject({ action: z.literal("type"), ref, value: z.string().min(1).max(2048) }),
   z.strictObject({ action: z.literal("click"), ref }),
   z.strictObject({ action: z.literal("press"), ref, key }),
   z.strictObject({ action: z.literal("select"), ref, value: z.string().max(2048) }),
+  scrollStep,
 ]);
-const navigateTarget = z.union([
-  z.literal("back"),
-  z.string().max(2048).startsWith("/"),
+
+const urlOrPath = z.string().max(2048).refine(value => value.startsWith("/") || value.startsWith("https://"), "Expected a path starting with / or an https:// URL.");
+const navigateTarget = z.union([z.literal("back"), urlOrPath]);
+const downloadCommand = z.union([
+  z.literal("list"),
+  z.strictObject({ ref }),
+  z.strictObject({ name: z.string().min(1).max(200), offset: z.int().nonnegative().optional() }),
 ]);
+
 export const runInput = z.strictObject({
   session: z.uuid(),
   revision: z.int().positive().optional(),
   steps: z.array(step).max(8).optional(),
   navigate: navigateTarget.optional(),
-  tab: z.union([z.enum(["list", "close"]), z.int().positive(), z.strictObject({ open: z.string().max(2048).startsWith("/") })]).optional(),
-  download: z.string().max(2048).startsWith("/").optional(),
-  signIn: z.literal(true).optional(),
+  tab: z.union([z.enum(["list", "close"]), z.int().positive(), z.strictObject({ open: urlOrPath })]).optional(),
+  download: downloadCommand.optional(),
+  secret: secretInput.optional(),
   diagnose: z.literal(true).optional(),
   mode: viewMode.optional(),
   find: findQuery.optional(),
@@ -46,8 +84,15 @@ export const runInput = z.strictObject({
   }).optional(),
   expect: expectSpec.optional(),
   offset: z.int().nonnegative().optional(),
-}).refine(input => [input.navigate, input.tab, input.download, input.signIn, input.steps].filter(Boolean).length <= 1 &&
-  !(input.signIn && (input.navigate || input.steps || input.waitFor || input.expect)));
+}).superRefine((input, ctx) => {
+  const actions = [input.navigate, input.tab, input.download, input.secret, input.steps].filter(item => item !== undefined);
+  if (actions.length > 1) {
+    ctx.addIssue({ code: "custom", message: "Choose at most one of steps, navigate, tab, download, or secret." });
+  }
+  if (input.mode === "changes" && input.offset !== undefined && input.offset > 0) {
+    ctx.addIssue({ code: "custom", message: 'Cannot combine mode: "changes" with non-zero offset.' });
+  }
+});
 
 type Run = z.infer<typeof runInput>;
 export type TabCommand = NonNullable<Run["tab"]>;
@@ -76,13 +121,51 @@ export class Tab {
   readonly page: Page | BrowsePage;
   #generation = 0;
   #origin: string;
-  #sites: ReadonlySet<string>;
+  #sites: ReadonlySet<string> | undefined;
+  #fixture: boolean;
+  #downloadsDir: string | undefined;
+  #uploadsDir: string | undefined;
   #view = new View();
   #notice = "";
-  #loginEligible = false;
-  #loginAttempted = false;
-  #onPath: ((path: string) => void) | undefined;
+  #onPath: ((target: string, dropped: boolean) => void) | undefined;
   #lastResponse: { url: string; status: number } | undefined;
+  #redactor = new SecretRedactor();
+  #secretArmed = false;
+  #inChallenge = false;
+
+  #onSecretFill = (secret: string, url: string) => {
+    this.#secretArmed = true;
+    this.#redactor.add(secret, url);
+  };
+
+  clearSecrets() {
+    this.#redactor.clear();
+    this.#secretArmed = false;
+  }
+
+  get inChallenge() {
+    return this.#inChallenge;
+  }
+
+  get downloadsDir() {
+    return this.page instanceof BrowsePage ? this.page.downloadsDir() : this.#downloadsDir;
+  }
+
+  get uploadsDir() {
+    return this.page instanceof BrowsePage ? this.page.uploadsDir() : this.#uploadsDir;
+  }
+
+  async hasVisibleSecret() {
+    if (!this.#secretArmed) return false;
+    if (!this.trusted) return true;
+    try {
+      if (this.page instanceof BrowsePage) return await this.page.hasVisibleSecret();
+      if (this.page.isClosed()) return false;
+      return await this.page.evaluate(hasVisibleSecretInput);
+    } catch {
+      return true;
+    }
+  }
 
   get notice() {
     return this.page instanceof BrowsePage ? this.page.notice : this.#notice;
@@ -94,7 +177,7 @@ export class Tab {
   }
 
   get trusted() {
-    return this.#sites.has(new URL(this.page.url()).origin);
+    return Boolean(allowedUrl(this.page.url(), this.#sites));
   }
 
   #httpStatus(currentUrl: string) {
@@ -102,11 +185,20 @@ export class Tab {
     return this.#lastResponse?.url === currentUrl ? this.#lastResponse.status : undefined;
   }
 
-  constructor(page: Page | BrowsePage, origin: string, sites: ReadonlySet<string>, onPath?: (path: string) => void) {
+  constructor(
+    page: Page | BrowsePage,
+    origin: string,
+    sites: ReadonlySet<string> | undefined,
+    onPath?: (target: string, dropped: boolean) => void,
+    options?: { fixture?: boolean; downloadsDir?: string; uploadsDir?: string },
+  ) {
     this.page = page;
     this.#origin = origin;
     this.#sites = sites;
     this.#onPath = onPath;
+    this.#fixture = Boolean(options?.fixture);
+    this.#downloadsDir = options?.downloadsDir;
+    this.#uploadsDir = options?.uploadsDir;
     if (page instanceof BrowsePage) {
       page.onNavigation = () => this.invalidate();
       return;
@@ -125,7 +217,7 @@ export class Tab {
   invalidate() {
     this.#generation++;
     this.#view.reset();
-    this.#loginEligible = false;
+    this.#inChallenge = false;
   }
 
   async observe(mode: ViewMode = "full", offset = 0, find?: string, signal?: AbortSignal, check?: ObserveCheck) {
@@ -133,16 +225,24 @@ export class Tab {
     const generation = ++this.#generation;
     if (!this.trusted) throw new Error("Outside trusted sites");
     const options = signal ? { mode: "ai" as const, signal } : { mode: "ai" as const };
-    const { tree, title, truncated } = this.page instanceof BrowsePage
-      ? await this.page.capture()
+    const raw = this.page instanceof BrowsePage
+      ? await this.page.capture(signal)
       : await Promise.all([this.page.ariaSnapshotJSON(options), this.page.title()])
         .then(([tree, title]) => ({ tree, title, truncated: false }));
+    const tree = this.#redactor.active ? this.#redactor.redact(raw.tree) : raw.tree;
+    const title = this.#redactor.active ? this.#redactor.redact(raw.title) : raw.title;
+    const truncated = raw.truncated;
     signal?.throwIfAborted();
     if (generation !== this.#generation || !this.trusted) {
       throw new Error("Page changed during observation.");
     }
-    const meta = { url: pageUrl(this.page.url()), title: pageTitle(title) };
-    const current = new URL(this.page.url());
+    const rawUrl = this.page.url();
+    const cleanUrl = pageUrl(rawUrl);
+    const meta = {
+      url: this.#redactor.active ? this.#redactor.redact(cleanUrl) : cleanUrl,
+      title: pageTitle(title),
+    };
+    const current = new URL(rawUrl);
     const signals: SignalContext = {
       requestedPath: check?.requestedPath,
       httpStatus: this.#httpStatus(meta.url),
@@ -154,20 +254,33 @@ export class Tab {
       expect: check?.expect,
     };
     const rendered = this.#view.render(tree, generation, mode, offset, find, meta, signals);
-    this.#loginEligible = !!rendered.outcome && !truncated && !check?.actionError &&
-      (rendered.outcome.state === "signed_out" || rendered.outcome.state === "expired") &&
-      (!rendered.outcome.httpStatus || rendered.outcome.httpStatus === 401);
-    if (rendered.outcome?.verified && rendered.outcome.state !== "expired" && check?.expect?.path === current.pathname &&
-        current.origin === this.#origin && !current.search && reusablePath(current.pathname)) {
-      this.#onPath?.(current.pathname);
+    this.#inChallenge = rendered.outcome?.state === "challenge";
+    let resumeDropped: "query" | "path" | undefined;
+    let resumeNotice: string | undefined;
+    if (rendered.outcome?.verified && rendered.outcome.state !== "expired" && rendered.outcome.state !== "signed_out") {
+      const sanitized = sanitizeResumeTarget(rawUrl, this.#origin, this.#sites);
+      if (sanitized.ok) {
+        this.#onPath?.(sanitized.target, sanitized.dropped);
+        if (sanitized.dropped) {
+          resumeDropped = "query";
+          resumeNotice = "Saved sanitized resume path; query/fragment omitted.";
+        }
+      } else if (sanitized.reason === "path") {
+        resumeDropped = "path";
+        resumeNotice = "Resume path not saved (transient or token-bearing path).";
+      }
     }
+    const challengeNotice = this.#inChallenge && !this.notice
+      ? "Verification challenge detected. Session stays open 30 minutes for human takeover in the dashboard without polling."
+      : undefined;
     const error = !check?.actionError && rendered.outcome?.verified === false
       ? verificationError(rendered.outcome, check?.completed ?? 0)
       : undefined;
     return {
       session: this.session,
       revision: generation,
-      notice: this.notice || (truncated ? "Large page. Browser snapshot truncated." : undefined),
+      notice: this.notice || (truncated ? "Large page. Browser snapshot truncated." : undefined) || challengeNotice || resumeNotice,
+      ...(resumeDropped ? { resumeDropped } : {}),
       ...rendered,
       ...(error ? { error } : {}),
     };
@@ -185,127 +298,284 @@ export class Tab {
   }
 
   #blocked(completed: number) {
+    const recovery = this.#origin
+      ? 'Use navigate: "/" with this revision to return home.'
+      : "Use navigate with an https:// URL and this revision to recover.";
     return {
       session: this.session, revision: this.#generation, completed,
+      uncertain: true as const,
       outcome: { state: "uncertain" as const, evidence: ["outside trusted sites"] },
-      error: 'Outside trusted sites. Use navigate: "/" with this revision to return home. Check earlier writes before retrying.',
+      error: `Outside trusted sites. ${recovery} Check earlier writes before retrying.`,
     };
   }
 
-  async run({ steps = [], navigate, signIn, diagnose, tab, download, revision, mode, find, offset, waitFor, expect }: Run, signal: AbortSignal,
-    login?: { resolve: ResolveLogin; owner: { profile: string; identity: string } }) {
-    if (!this.trusted && navigate !== "/" && !tab) return this.#blocked(0);
-    if ((steps.length || navigate || signIn || download || (tab && tab !== "list")) && revision !== this.#generation) {
-      return { error: "Actions require the latest revision. Observe again.", completed: 0 };
+  #canRecoverWith(navigate: Run["navigate"]) {
+    if (!navigate || navigate === "back") return false;
+    if (this.#origin) return navigate === "/";
+    return Boolean(allowedUrl(navigate, this.#sites));
+  }
+
+  async #playwrightFillSecret(
+    page: Page,
+    targetRef: string,
+    input: NonNullable<Run["secret"]>,
+    owner: { identity: string; profile: string },
+    resolve: ResolveSecret,
+    signal: AbortSignal,
+  ) {
+    return performSecretFill({
+      allowLoopback: this.#fixture,
+      sites: this.#sites,
+      currentUrl: async () => page.url(),
+      inspect: async (refId, expectedOrigin, field, allowLoopback) => {
+        const result = await page.getByRef(refId).evaluate(inspectSecretField, { expectedOrigin, field, allowLoopback });
+        return result as SecretCheck;
+      },
+      fill: async (refId, value) => {
+        await page.getByRef(refId).fill(value, { signal });
+      },
+    }, targetRef, input, owner, resolve, signal, this.#onSecretFill);
+  }
+
+  async run(
+    { steps = [], navigate, secret, diagnose, tab, download, revision, mode, find, offset, waitFor, expect }: Run,
+    signal: AbortSignal,
+    secrets?: { resolve: ResolveSecret; owner: { profile: string; identity: string } },
+  ) {
+    if (!this.trusted && !this.#canRecoverWith(navigate) && !tab) return this.#blocked(0);
+    const downloadNeedsRevision = Boolean(download && typeof download === "object" && "ref" in download);
+    if ((steps.length || navigate || secret || downloadNeedsRevision || (tab && tab !== "list")) && revision !== this.#generation) {
+      return {
+        session: this.session, revision: this.#generation,
+        error: "Actions require the latest revision. Observe again.", refused: true as const, completed: 0,
+      };
     }
-    if (steps.some(({ ref }) => !this.#view.refs.has(ref))) {
-      return { error: "Stale reference. Observe again.", completed: 0 };
+    if (steps.some(item => item.ref !== undefined && !this.#view.refs.has(item.ref))) {
+      return {
+        session: this.session, revision: this.#generation,
+        error: "Stale reference. Observe again.", refused: true as const, completed: 0,
+      };
+    }
+    if (secret && !this.#view.refs.has(secret.ref)) {
+      return {
+        session: this.session, revision: this.#generation,
+        error: "Stale reference. Observe again.", refused: true as const, completed: 0,
+      };
+    }
+    if (download && typeof download === "object" && "ref" in download && !this.#view.refs.has(download.ref)) {
+      return {
+        session: this.session, revision: this.#generation,
+        error: "Stale reference. Observe again.", refused: true as const, completed: 0,
+      };
+    }
+    const stagedUploads = new Map<string, { path: string; name: string; size: number }>();
+    for (const item of steps) {
+      if (item.action === "upload" && "file" in item) {
+        const dir = this.uploadsDir;
+        const staged = dir ? await resolveStagedUpload(dir, item.file) : undefined;
+        if (!staged) {
+          return {
+            session: this.session, revision: this.#generation,
+            error: "Unknown staged file. Upload it to this session first.", refused: true as const, completed: 0,
+          };
+        }
+        stagedUploads.set(item.file, staged);
+      }
     }
     let completed = 0;
     let error: string | undefined;
+    let refused = false;
+    let uncertain = false;
     let tabs: Awaited<ReturnType<BrowsePage["tabs"]>> | undefined;
-    let file: { data: string } | undefined;
-    const status = signIn ? new LoginStatus() : undefined;
-    const diagnostics = () => ({
-      ...(status ? { login: status } : {}),
-      ...((status || diagnose) && this.page instanceof BrowsePage ? { network: this.page.diagnostics() } : {}),
-    });
-    if (status) {
-      if (!this.#loginEligible || !login || !(this.page instanceof BrowsePage) || this.#loginAttempted) {
-        status.stage = this.#loginAttempted ? "already_attempted" : !this.#loginEligible ? "not_eligible" : "no_bridge";
-        return { session: this.session, revision: this.#generation, error: "Sign-in unavailable. Check login status.", completed, ...diagnostics() };
+    let file: DownloadChunk | DownloadEntry | undefined;
+    let downloads: DownloadEntry[] | undefined;
+    const diagnostics = () => (diagnose && this.page instanceof BrowsePage ? { network: this.page.diagnostics() } : {});
+    if (secret) {
+      if (!secrets) {
+        return {
+          session: this.session, revision: this.#generation,
+          error: "Secret fill unavailable (no_bridge).", refused: true as const, completed, ...diagnostics(),
+        };
       }
-      this.invalidate();
+      const targetRef = this.#view.refs.get(secret.ref)!;
       try {
-        const path = await this.page.signIn(status, login.resolve, login.owner, signal);
-        if (path) {
+        const result = this.page instanceof BrowsePage
+          ? await this.page.fillSecret(targetRef, secret, secrets.owner, secrets.resolve, signal, this.#onSecretFill)
+          : await this.#playwrightFillSecret(this.page, targetRef, secret, secrets.owner, secrets.resolve, signal);
+        if (result.ok) {
           completed = 1;
-          expect = { signedIn: true, path };
-        } else error = status.attempted ? "Sign-in unconfirmed. Do not resubmit." : "Sign-in stopped before filling. Check login status.";
-      } catch {
-        error = status.attempted ? "Sign-in outcome unknown. Inspect the account page without resubmitting." : "Sign-in stopped before filling.";
-      } finally {
-        this.#loginAttempted = status.attempted;
-      }
-    } else if (tab || download) {
-      if (!(this.page instanceof BrowsePage)) return { error: "Requires Helium.", completed };
-      try {
-        if (tab) {
-          if (tab !== "list") this.invalidate();
-          tabs = await this.page.tabs(tab, this.#origin);
-        } else if (download) {
-          const url = new URL(download, this.#origin);
-          if (url.origin !== this.#origin || url.username || url.password) throw new Error("Outside profile");
-          file = { data: await this.page.download(url.href) };
+        } else {
+          refused = true;
+          error = `Secret fill refused (${result.reason}).`;
         }
-        completed = tab === "list" ? 0 : 1;
       } catch {
-        error = tab ? "Tab unavailable. List trusted tabs before continuing." : "Download failed. Use a same-origin path up to 32 KiB without redirects.";
+        uncertain = true;
+        error = "Secret fill failed. Inspect the page before retrying.";
+      }
+    } else if (tab) {
+      if (!(this.page instanceof BrowsePage)) {
+        return {
+          session: this.session, revision: this.#generation,
+          error: "Requires Helium.", refused: true as const, completed,
+        };
+      }
+      try {
+        if (tab !== "list") {
+          this.#redactor.clear();
+          this.invalidate();
+        }
+        tabs = await this.page.tabs(tab, this.#origin, signal);
+        completed = tab === "list" ? 0 : 1;
+      } catch (err) {
+        if (err instanceof PreInputError) refused = true;
+        else uncertain = true;
+        error = "Tab unavailable. List trusted tabs before continuing.";
+      }
+    } else if (download) {
+      try {
+        if (this.page instanceof BrowsePage) {
+          if (download === "list") {
+            downloads = await this.page.listDownloads();
+          } else if ("ref" in download) {
+            const targetRef = this.#view.refs.get(download.ref)!;
+            file = await this.page.clickDownload(targetRef, signal);
+            completed = 1;
+          } else {
+            file = await this.page.readDownload(download.name, download.offset ?? 0);
+          }
+        } else {
+          if (!this.#downloadsDir) throw new PreInputError("Downloads unavailable");
+          if (download === "list") {
+            downloads = await listDownloads(this.#downloadsDir);
+          } else if ("ref" in download) {
+            const targetRef = this.#view.refs.get(download.ref)!;
+            const before = await snapshotDownloads(this.#downloadsDir);
+            await this.page.getByRef(targetRef).click({ signal });
+            file = await waitForNewDownload(this.#downloadsDir, before, signal);
+            completed = 1;
+          } else {
+            file = await readDownloadChunk(this.#downloadsDir, download.name, download.offset ?? 0);
+          }
+        }
+      } catch (err) {
+        if (download === "list" || (typeof download === "object" && "name" in download) || err instanceof PreInputError) {
+          refused = true;
+          error = err instanceof PreInputError
+            ? err.message
+            : "Download unavailable. List downloads or check the file name and offset.";
+        } else {
+          uncertain = true;
+          error = "Download unavailable. Click a download control or list downloads. Files must be ≤2 MiB.";
+        }
       }
     } else if (navigate) {
-      const url = navigate === "back" ? undefined : new URL(navigate, this.#origin);
-      if (url && (url.origin !== this.#origin || url.username || url.password)) {
-        return { error: "Path must stay on the profile origin.", completed: 0 };
+      const base = this.#origin || (URL.canParse(this.page.url()) ? new URL(this.page.url()).origin : undefined);
+      const url = navigate === "back" ? undefined : resolveTargetUrl(navigate, base, this.#sites);
+      if (navigate !== "back" && !url) {
+        return {
+          session: this.session, revision: this.#generation, refused: true as const,
+          error: this.#origin ? "Target must stay on the profile's trusted origins." : "Target must be a public https:// URL.",
+          completed: 0,
+        };
       }
       this.#lastResponse = undefined;
       this.invalidate();
       try {
-        if (this.page instanceof BrowsePage) await this.page.navigate(url?.href ?? "back");
+        if (this.page instanceof BrowsePage) await this.page.navigate(url?.href ?? "back", signal);
         else if (url) await this.page.goto(url.href, { waitUntil: "domcontentloaded", signal });
         else await this.page.goBack({ waitUntil: "domcontentloaded", signal });
       } catch {
+        uncertain = true;
         error = "Navigation failed. Inspect the page before retrying.";
       }
     } else {
       try {
-        for (const step of steps) {
+        for (const item of steps) {
           signal.throwIfAborted();
-          const target = this.#view.refs.get(step.ref);
-          if (!target) {
+          const target = item.ref !== undefined ? this.#view.refs.get(item.ref) : undefined;
+          if (item.ref !== undefined && !target) {
+            if (completed === 0) refused = true;
+            else uncertain = true;
             error = "Page changed. Remaining actions skipped.";
             break;
           }
           if (this.page instanceof BrowsePage) {
-            await this.page.act(step, target);
+            await this.page.act(item, target, signal);
             completed++;
             if (this.notice) {
-              if (completed < steps.length) error = "Batch interrupted. Inspect the page before continuing.";
+              if (completed < steps.length) {
+                uncertain = true;
+                error = "Batch interrupted. Inspect the page before continuing.";
+              }
               break;
             }
             continue;
           }
-          const locator = this.page.getByRef(target);
-          switch (step.action) {
+          if (item.action === "scroll") {
+            if (target && item.deltaX === undefined && item.deltaY === undefined && item.to === undefined) {
+              await this.page.getByRef(target).scrollIntoViewIfNeeded({ signal });
+            } else {
+              if (target) {
+                const box = await this.page.getByRef(target).boundingBox();
+                if (box) await this.page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+              } else {
+                await this.page.mouse.move(640, 360);
+              }
+              const deltaY = item.deltaY ?? (item.to === "top" ? -4000 : item.to === "bottom" ? 4000 : 0);
+              await this.page.mouse.wheel(item.deltaX ?? 0, deltaY);
+            }
+            completed++;
+            continue;
+          }
+          const locator = this.page.getByRef(target!);
+          switch (item.action) {
             case "upload":
-              await locator.setInputFiles({ name: step.name, mimeType: "application/octet-stream", buffer: Buffer.from(step.data, "base64") }, { signal });
+              if ("file" in item) {
+                const staged = stagedUploads.get(item.file)!;
+                const buffer = await readFile(staged.path);
+                await locator.setInputFiles({ name: staged.name, mimeType: "application/octet-stream", buffer }, { signal });
+              } else {
+                await locator.setInputFiles({ name: item.name, mimeType: "application/octet-stream", buffer: Buffer.from(item.data, "base64") }, { signal });
+              }
               break;
             case "fill":
-              await locator.fill(step.value, { signal });
+              await locator.fill(item.value, { signal });
+              break;
+            case "type":
+              await locator.click({ signal });
+              await locator.pressSequentially(item.value, { signal });
               break;
             case "click":
               await locator.click({ signal });
               break;
             case "press":
-              await locator.press(step.key, { signal });
+              await locator.press(item.key, { signal });
               break;
             case "select":
-              await locator.selectOption(step.value, { signal });
+              await locator.selectOption(item.value, { signal });
               break;
           }
           completed++;
         }
-      } catch {
-        error = "Outcome unknown. The action may have succeeded. Call run with the same session and no steps to check before retrying.";
+      } catch (err) {
+        if (completed === 0 && err instanceof PreInputError) {
+          refused = true;
+          error = err.message;
+        } else {
+          uncertain = true;
+          error = "Outcome unknown. The action may have succeeded. Call run with the same session and no steps to check before retrying.";
+        }
       }
     }
     if (waitFor && !error && !signal.aborted && this.trusted) {
       const state = waitFor.state ?? "visible";
       try {
-        if (this.page instanceof BrowsePage) await this.page.wait(waitFor);
+        if (this.page instanceof BrowsePage) await this.page.wait(waitFor, signal);
         else await this.page.getByText(waitFor.text, { exact: waitFor.exact ?? true }).first().waitFor({
           state, timeout: waitFor.timeoutMs ?? 5000, signal,
         });
       } catch {
+        uncertain = true;
         error = state === "hidden"
           ? "Outcome unknown. Text remained visible. Inspect before retrying."
           : "Outcome unknown. Expected text did not appear. Inspect before retrying.";
@@ -314,28 +584,59 @@ export class Tab {
     if (signal.aborted) {
       return {
         error: "Control changed. Outcome unknown.",
+        uncertain: true as const,
         completed,
         outcome: { state: "uncertain" as const, evidence: ["control changed"] },
       };
     }
+    const finalize = (payload: Record<string, unknown>) =>
+      this.#redactor.active ? this.#redactor.redact(payload) : payload;
+    const wantsObserve = mode !== undefined || find !== undefined || offset !== undefined || waitFor !== undefined || expect !== undefined;
+    const isMetadataQuery = tab === "list" || download === "list" || Boolean(download && typeof download === "object" && "name" in download);
+    if (isMetadataQuery && !wantsObserve) {
+      return finalize({
+        session: this.session,
+        revision: this.#generation,
+        completed,
+        ...(tabs ? { tabs } : {}),
+        ...(file ? { file } : {}),
+        ...(downloads ? { downloads } : {}),
+        ...diagnostics(),
+        ...(refused ? { refused: true } : {}),
+        ...(uncertain ? { uncertain: true } : {}),
+        ...(error ? { error } : {}),
+      });
+    }
+    const requestedPath = navigate && navigate !== "back"
+      ? (navigate.startsWith("/") ? navigate : URL.canParse(navigate) ? new URL(navigate).pathname : undefined)
+      : undefined;
     const check: ObserveCheck = {
-      requestedPath: navigate && navigate !== "back" ? navigate : undefined,
-      actionError: error,
+      requestedPath,
+      actionError: uncertain ? error : undefined,
       completed,
       expect,
     };
     try {
       const observed = await this.#observeAfterRun(error ? "full" : mode, error ? 0 : offset, error ? undefined : find, signal, check);
       const finalError = error ?? observed.error;
-      return { ...observed, completed, tabs, file, ...diagnostics(), ...(finalError ? { error: finalError } : {}) };
+      return finalize({
+        ...observed, completed, tabs, file, downloads, ...diagnostics(),
+        ...(refused && !uncertain ? { refused: true } : {}),
+        ...(uncertain ? { uncertain: true } : {}),
+        ...(finalError ? { error: finalError } : {}),
+      });
     } catch {
-      if (!this.trusted) return { ...this.#blocked(completed), tabs, ...diagnostics() };
-      return {
+      if (!this.trusted) return finalize({ ...this.#blocked(completed), tabs, ...diagnostics() });
+      return finalize({
         ...diagnostics(), tabs, session: this.session, revision: this.#generation,
         error: "Observation failed. Call run with the same session and no steps before retrying any actions.",
+        uncertain: true,
         completed,
         outcome: { state: "uncertain" as const, evidence: ["observation failed"] },
-      };
+      });
+    } finally {
+      if (this.trusted) this.#redactor.pruneForUrl(this.page.url());
+      else this.#redactor.clear();
     }
   }
 }

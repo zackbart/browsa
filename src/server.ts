@@ -5,10 +5,35 @@ import { toNodeHandler } from "@modelcontextprotocol/node";
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { type Gate } from "./access.ts";
+import { MAX_FILE_BYTES, safeDownloadName, safeUploadName } from "./files.ts";
 import { inputEvent } from "./profile.ts";
 import { type Registry, operation, profileName } from "./registry.ts";
 import { expectSpec } from "./state.ts";
 import { findQuery, runInput, viewMode } from "./tab.ts";
+
+export const openInput = z.strictObject({
+  profile: profileName.optional(),
+  path: z.string().max(2048).startsWith("/").optional(),
+  url: z.url({ protocol: /^https$/ }).max(2048).optional(),
+  resume: z.boolean().optional(),
+  session: z.uuid().optional(),
+  mode: viewMode.optional(),
+  find: findQuery.optional(),
+  expect: expectSpec.optional(),
+}).superRefine((input, ctx) => {
+  if (input.path && input.url) {
+    ctx.addIssue({ code: "custom", message: "Pass either path or url, not both." });
+  }
+  if (input.resume && (input.path || input.url)) {
+    ctx.addIssue({ code: "custom", message: "Cannot combine resume with path or url." });
+  }
+  if (input.session && !input.resume) {
+    ctx.addIssue({ code: "custom", message: "session requires resume: true." });
+  }
+  if (input.mode === "changes" && !input.resume) {
+    ctx.addIssue({ code: "custom", message: 'mode: "changes" requires resume: true on open.' });
+  }
+});
 
 async function reply(operation: Promise<unknown>) {
   const result = await operation.catch(() => ({ error: "Browser unavailable. Check the display, profile and site." }));
@@ -18,39 +43,35 @@ async function reply(operation: Promise<unknown>) {
   };
 }
 
+function ownedProfile(registry: Registry, caller: string, session: string) {
+  return registry.allowed(caller).map(name => registry.profiles.get(name))
+    .find(p => p?.session === session && p.owner === caller);
+}
+
 function tools(registry: Registry, caller: string) {
   const server = new McpServer({ name: "browsa", version: "dev" });
-  const owned = (session: string) => registry.allowed(caller).map(name => registry.profiles.get(name))
-    .find(p => p?.session === session && p.owner === caller);
-  const missing = () => Promise.resolve({ error: "Unknown session." });
+  const owned = (session: string) => ownedProfile(registry, caller, session);
+  const missing = () => Promise.resolve({ error: "Unknown session.", refused: true as const });
   server.registerTool("profiles", {
-    description: "List browser profiles granted to this identity.",
+    description: "List granted browser profiles with allowed sites, state, resumability and busy guidance.",
     inputSchema: z.strictObject({}),
     annotations: { readOnlyHint: true },
-  }, () => reply(Promise.resolve(registry.allowed(caller))));
+  }, () => reply(Promise.resolve(registry.describe(caller))));
   server.registerTool("open", {
-    description: "Start or recover a session on a granted profile. Use resume without a path to attach to your live tab or relaunch an idle profile at your last verified primary path or home. Only with resume and without expect, renew:true can submit one host-approved login on a signed-out form. Set expect.path to verify an exact reusable path. Use expect.signedIn to require a sign-out control.",
-    inputSchema: z.strictObject({
-      profile: profileName.optional(),
-      path: z.string().max(2048).startsWith("/").optional(),
-      resume: z.boolean().optional(),
-      renew: z.literal(true).optional(),
-      mode: viewMode.optional(),
-      find: findQuery.optional(),
-      expect: expectSpec.optional(),
-    }).refine(input => !(input.resume && input.path) && (!input.renew || (input.resume && !input.expect))),
-  }, ({ path, resume, renew, profile, mode, find, expect }) => {
+    description: "Start or resume a session on a granted profile. Pass url (https://...) for unrestricted profiles or path/url for restricted profiles. Use resume:true alone to relaunch an idle profile at its last verified sanitized path or claim an unclaimed human handback; pass resume:true with your existing session to reattach an active lease.",
+    inputSchema: openInput,
+  }, ({ path, url, resume, session, profile, mode, find, expect }) => {
     const names = registry.allowed(caller);
     const name = profile ?? (names.length === 1 ? names[0] : undefined);
     const target = name && names.includes(name) && registry.profiles.get(name);
-    if (!target) return reply(Promise.resolve({ error: "Choose a granted profile using profiles." }));
+    if (!target) return reply(Promise.resolve({ error: "Choose a granted profile using profiles.", refused: true as const }));
     const view = { mode, find, expect };
-    return reply(resume ? target.resume(caller, view, renew ? registry.resolveLogin : undefined) : target.open(caller, path ?? "/", view));
+    return reply(resume ? target.resume(caller, session, view) : target.open(caller, url ?? path, view));
   });
   server.registerTool("run", {
-    description: "Observe or use the latest revision for each action. Navigate a path or back. Batch fill, click, press, select, upload (name + base64 data). Helium tab accepts list, numeric id, {open: path} or close. Download a same-origin path. Files ≤32 KiB. Use find to filter and changes to retain unchanged refs. waitFor matches exact text by default. expect checks signedIn, path, text or absent before filtering. On an approved form use signIn:true alone once. Never supply credentials. Inspect uncertain writes without replay. diagnose:true returns proxy counts.",
+    description: "Observe or use the latest revision for each action. Navigate a path, https:// URL, or back. Batch click, fill, type, press, select (value or label), scroll, or upload (staged file UUID or inline base64 ≤2 MiB). Helium tab accepts list, numeric id, {open: path|url}, or close. download accepts list, {ref} (metadata only), or {name, offset?} (explicit 256 KiB base64 chunk). tab:list and download list/read skip re-snapshotting unless observation options are passed. secret fills one current top-level ref ({ref, item, field}). find matches groups (including in controls mode); changes diffs full pages. waitFor matches exact text by default; expect verifies before filtering. diagnose:true returns proxy counts.",
     inputSchema: runInput,
-  }, input => reply(owned(input.session)?.run(caller, input, registry.resolveLogin) ?? missing()));
+  }, input => reply(owned(input.session)?.run(caller, input, registry.resolveSecret) ?? missing()));
   server.registerTool("close", {
     description: "Release the browser. Site data stays in the profile.",
     inputSchema: z.strictObject({ session: z.uuid() }),
@@ -107,6 +128,58 @@ async function dashboard(registry: Registry, owner: string, req: IncomingMessage
   return res.end(JSON.stringify({ owner, profiles: registry.list(), demo: registry.demo }));
 }
 
+const sessionHeader = z.uuid();
+
+async function rawBody(req: IncomingMessage, limit: number) {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > limit) return;
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks, total);
+}
+
+function jsonReply(res: ServerResponse, status: number, payload: unknown) {
+  res.writeHead(status, { "Content-Type": "application/json" });
+  res.end(JSON.stringify(payload));
+}
+
+async function handleFileTransfer(registry: Registry, caller: string, req: IncomingMessage, res: ServerResponse) {
+  const session = sessionHeader.safeParse(req.headers["x-browsa-session"]).data;
+  const filename = typeof req.headers["x-browsa-filename"] === "string" ? req.headers["x-browsa-filename"] : "";
+  if (!session || !filename) return jsonReply(res, 400, { error: "Missing session or filename header." });
+  const profile = ownedProfile(registry, caller, session);
+  if (!profile) return jsonReply(res, 404, { error: "Unknown session." });
+  if (req.method === "POST" && req.url === "/files/upload") {
+    if (!safeUploadName(filename)) return jsonReply(res, 400, { error: "Invalid filename." });
+    const bytes = await rawBody(req, MAX_FILE_BYTES);
+    if (!bytes) return jsonReply(res, 413, { error: "File exceeds 2 MiB limit." });
+    try {
+      const staged = await profile.stageUpload(caller, session, filename, bytes);
+      return jsonReply(res, 200, staged);
+    } catch {
+      return jsonReply(res, 409, { error: "Session unavailable for upload." });
+    }
+  }
+  if (req.method === "GET" && req.url === "/files/download") {
+    if (!safeDownloadName(filename)) return jsonReply(res, 400, { error: "Invalid filename." });
+    try {
+      const file = await profile.readDownloadBytes(caller, session, filename);
+      res.writeHead(200, {
+        "Content-Type": "application/octet-stream",
+        "Content-Length": String(file.size),
+      });
+      return res.end(file.bytes);
+    } catch {
+      return jsonReply(res, 404, { error: "Download unavailable." });
+    }
+  }
+  return res.writeHead(405).end();
+}
+
 export async function serve(registry: Registry, gate: Gate, ports = { mcp: 0, dashboard: 0 }, bind = "127.0.0.1") {
   async function route(scope: "dashboard" | "mcp", req: IncomingMessage, res: ServerResponse) {
     res.setHeader("Cache-Control", "no-store");
@@ -118,10 +191,14 @@ export async function serve(registry: Registry, gate: Gate, ports = { mcp: 0, da
     const caller = await gate(req, scope);
     if (!caller) return res.writeHead(401).end();
     if (scope === "dashboard") return dashboard(registry, caller, req, res);
-    if (!req.method || req.url !== "/mcp") return res.writeHead(404).end();
+    if (!req.method) return res.writeHead(404).end();
     if (!registry.allowed(caller).length) return res.writeHead(403).end();
+    if (req.url === "/files/upload" || req.url === "/files/download") {
+      return handleFileTransfer(registry, caller, req, res);
+    }
+    if (req.url !== "/mcp") return res.writeHead(404).end();
     const handler = createMcpHandler(() => tools(registry, caller));
-    const handle = toNodeHandler(handler, { maxRequestBodySize: 65536 });
+    const handle = toNodeHandler(handler, { maxRequestBodySize: 4 * 1024 * 1024 });
     try {
       await handle(req as typeof req & { method: string; url: string }, res);
     } finally {

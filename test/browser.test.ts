@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { execFile } from "node:child_process";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { test } from "node:test";
+import { promisify } from "node:util";
 import { fixture, ref } from "./fixture.ts";
+
+const execFileAsync = promisify(execFile);
 
 test("reconnect, batch once, release and isolate persisted site data", async t => {
   const f = await fixture(t);
@@ -23,7 +30,11 @@ test("reconnect, batch once, release and isolate persisted site data", async t =
   assert.match(saved.view ?? "", /oats saved 1/);
   await second.call("run", { session, revision, steps }, true);
   assert.match((await second.call("run", { session })).view ?? "", /oats saved 1/);
-  const recovered = await second.call("open", { resume: true });
+  const plainRefused = await second.call("open", { resume: true }, true);
+  assert.equal(plainRefused.refused, true);
+  assert.equal(plainRefused.session, undefined);
+  assert.equal(plainRefused.view, undefined);
+  const recovered = await second.call("open", { resume: true, session });
   assert.equal(recovered.session, session);
   assert.match(recovered.view ?? "", /oats saved 1/);
   assert.ok((await second.call("close", { session })).closed);
@@ -163,7 +174,8 @@ test("takeover interrupts a pending call, expires input and requires a fresh obs
   profile.handBack();
   await assert.rejects(profile.input(control, { type: "key", value: "Tab" }));
   await client.call("run", { session, revision, steps: [{ action: "click", ref: ref(view, "button Save") }] }, true);
-  const fresh = await client.call("open", { resume: true });
+  await client.call("open", { resume: true }, true);
+  const fresh = await client.call("open", { resume: true, session });
   const saved = await client.call("run", { session, revision: fresh.revision, steps: [{ action: "click", ref: ref(fresh.view!, "button Save") }] });
   assert.match(saved.view ?? "", /human saved/);
 });
@@ -435,6 +447,7 @@ test("saved synthetic auth survives relaunch and server restart with off-page ve
 
   const live = await client.call("open", {
     resume: true,
+    session: login.session,
     expect: { signedIn: true, path: "/account", text: "Member #4821" },
   });
   assert.equal(live.session, login.session);
@@ -613,4 +626,457 @@ test("only verified paths survive relaunch and recovery is scoped to the grant",
   await f.registry.change({ action: "grant", name, identity: "alpha@example.test" });
   const fresh = await client.call("open", { resume: true });
   assert.equal(new URL(fresh.url!).pathname, "/");
+});
+
+test("type, scroll, secret fill and genuine >32 KiB downloads work through MCP", async t => {
+  const f = await fixture(t);
+  const siteOrigin = f.registry.profiles.get("alpha")!.origin;
+  f.registry.resolveSecret = async req => {
+    if (req.origin !== siteOrigin || req.item !== "member_acct") return;
+    if (req.field === "username") return { origin: siteOrigin, value: "synthetic@example.test" };
+    if (req.field === "password") return { origin: siteOrigin, value: "secret-fixture-pass" };
+    return;
+  };
+  const client = await f.client();
+  const home = await client.call("open");
+  assert.ok(home.session && home.view);
+  const typed = await client.call("run", {
+    session: home.session,
+    revision: home.revision,
+    steps: [
+      { action: "type", ref: ref(home.view, "textbox Item"), value: "typed-val" },
+      { action: "scroll", deltaY: 200 },
+      { action: "click", ref: ref(home.view, "button Save") },
+    ],
+  });
+  assert.equal(typed.completed, 3);
+  assert.match(typed.view ?? "", /typed-val saved 1/);
+
+  const login = await client.call("run", { session: home.session, revision: typed.revision, navigate: "/login" });
+  assert.ok(login.view);
+  const refused = await client.call("run", {
+    session: home.session,
+    revision: login.revision,
+    secret: { ref: ref(login.view, "textbox Email"), item: "member_acct", field: "password" },
+  }, true);
+  assert.match(refused.error ?? "", /wrong_field_type/);
+
+  const filledUser = await client.call("run", {
+    session: home.session,
+    revision: refused.revision,
+    secret: { ref: ref(refused.view!, "textbox Email"), item: "member_acct", field: "username" },
+  });
+  assert.equal(filledUser.completed, 1);
+  const filledPass = await client.call("run", {
+    session: home.session,
+    revision: filledUser.revision,
+    secret: { ref: ref(filledUser.view!, "textbox Password"), item: "member_acct", field: "password" },
+  });
+  assert.equal(filledPass.completed, 1);
+  assert.doesNotMatch(JSON.stringify(filledPass), /secret-fixture-pass/);
+
+  const signedIn = await client.call("run", {
+    session: home.session,
+    revision: filledPass.revision,
+    steps: [{ action: "click", ref: ref(filledPass.view!, "button Log in") }],
+    expect: { signedIn: true, path: "/account" },
+  });
+  assert.equal(signedIn.outcome?.verified, true);
+  const downloaded = await client.call("run", {
+    session: home.session,
+    revision: signedIn.revision,
+    download: { ref: ref(signedIn.view!, "link Download report") },
+  });
+  assert.equal(downloaded.completed, 1);
+  assert.equal(downloaded.file?.name, "report.bin");
+  assert.equal(downloaded.file?.size, 96 * 1024);
+  assert.equal(downloaded.file?.data, undefined);
+  const listed = await client.call("run", { session: home.session, download: "list" });
+  assert.deepEqual(listed.downloads, [{ name: "report.bin", size: 96 * 1024 }]);
+  assert.equal(listed.revision, downloaded.revision);
+  assert.equal(listed.view, undefined);
+  const chunk = await client.call("run", { session: home.session, download: { name: "report.bin", offset: 0 } });
+  assert.equal(chunk.revision, downloaded.revision);
+  assert.equal(chunk.view, undefined);
+  assert.equal(Buffer.from(chunk.file!.data!, "base64").length, 96 * 1024);
+});
+
+test("secrets stay redacted across later observations, failed fills and frames while takeover keeps working", async t => {
+  const f = await fixture(t);
+  const siteOrigin = f.registry.profiles.get("alpha")!.origin;
+  const profile = f.registry.profiles.get("alpha")!;
+  const synthPass = "SyntheticEchoPass#77";
+  const synthOtp = "814209";
+  f.registry.resolveSecret = async req => {
+    if (req.origin !== siteOrigin || req.item !== "echo_acct") return;
+    if (req.field === "password") return { origin: siteOrigin, value: synthPass };
+    if (req.field === "otp") return { origin: siteOrigin, value: synthOtp };
+    return;
+  };
+  const client = await f.client();
+  const opened = await client.call("open", { path: "/otp-echo" });
+  assert.ok(opened.session && opened.view);
+  assert.ok((await profile.frame(opened.session)).length > 2000);
+
+  const zipRefused = await client.call("run", {
+    session: opened.session,
+    revision: opened.revision,
+    secret: { ref: ref(opened.view, "textbox ZIP code"), item: "echo_acct", field: "otp" },
+  }, true);
+  assert.match(zipRefused.error ?? "", /wrong_field_type/);
+  assert.ok((await profile.frame(opened.session)).length > 2000);
+
+  const armed = await client.call("run", {
+    session: opened.session,
+    revision: zipRefused.revision,
+    steps: [{ action: "click", ref: ref(zipRefused.view!, "button Prepare failing field") }],
+  });
+  const failedFill = await client.call("run", {
+    session: opened.session,
+    revision: armed.revision,
+    secret: { ref: ref(armed.view!, "textbox Failing code"), item: "echo_acct", field: "otp" },
+  }, true);
+  assert.equal(failedFill.completed, 0);
+  assert.match(failedFill.error ?? "", /Secret fill failed/);
+  assert.doesNotMatch(JSON.stringify(failedFill), new RegExp(synthOtp));
+  assert.match(failedFill.view ?? "", /\[redacted\]/);
+  await assert.rejects(profile.frame(opened.session));
+
+  const afterFail = await client.call("run", { session: opened.session });
+  assert.doesNotMatch(JSON.stringify(afterFail), new RegExp(synthOtp));
+  assert.match(afterFail.view ?? "", /\[redacted\]/);
+  await assert.rejects(profile.frame(opened.session));
+
+  const filledOtp = await client.call("run", {
+    session: opened.session,
+    revision: afterFail.revision,
+    secret: { ref: ref(afterFail.view!, "textbox Verification code"), item: "echo_acct", field: "otp" },
+  });
+  assert.equal(filledOtp.completed, 1);
+  assert.doesNotMatch(JSON.stringify(filledOtp), new RegExp(synthOtp));
+  assert.match(filledOtp.view ?? "", /\[redacted\]/);
+  await assert.rejects(profile.frame(opened.session));
+
+  const laterObserve = await client.call("run", { session: opened.session });
+  assert.doesNotMatch(JSON.stringify(laterObserve), new RegExp(synthOtp));
+  assert.match(laterObserve.view ?? "", /\[redacted\]/);
+  const probeFind = await client.call("run", { session: opened.session, find: synthOtp });
+  assert.equal(probeFind.view, "");
+  assert.equal(probeFind.total, 0);
+  await assert.rejects(profile.frame(opened.session));
+
+  const fullBeforePass = await client.call("run", { session: opened.session });
+  const filledPass = await client.call("run", {
+    session: opened.session,
+    revision: fullBeforePass.revision,
+    secret: { ref: ref(fullBeforePass.view!, "textbox Password"), item: "echo_acct", field: "password" },
+  });
+  assert.equal(filledPass.completed, 1);
+  assert.doesNotMatch(JSON.stringify(filledPass), new RegExp(synthPass));
+  await assert.rejects(profile.frame(opened.session));
+
+  const cleared = await client.call("run", {
+    session: opened.session,
+    revision: filledPass.revision,
+    steps: [{ action: "click", ref: ref(filledPass.view!, "button Clear") }],
+  });
+  assert.equal(cleared.completed, 1);
+  assert.ok((await profile.frame(opened.session)).length > 2000);
+
+  await profile.take();
+  assert.ok((await profile.frame(opened.session)).length > 2000);
+  profile.handBack();
+  const resumed = await client.call("open", { resume: true, session: opened.session });
+  const nextPage = await client.call("run", {
+    session: opened.session,
+    revision: resumed.revision,
+    steps: [{ action: "click", ref: ref(resumed.view!, "link Continue") }],
+  });
+  assert.match(nextPage.url ?? "", /\/next$/);
+  assert.ok((await profile.frame(opened.session)).length > 2000);
+});
+
+test("shared identity threads cannot commandeer active leases, and profiles returns compact safe metadata", async t => {
+  const f = await fixture(t);
+  const threadA = await f.client();
+  const threadB = await f.client();
+  const initialProfiles = await threadB.profiles();
+  assert.equal(initialProfiles.length, 1);
+  assert.equal(initialProfiles[0]?.name, "alpha");
+  assert.equal(initialProfiles[0]?.state, "idle");
+  assert.equal(initialProfiles[0]?.resumable, true);
+  assert.ok(Array.isArray(initialProfiles[0]?.sites));
+
+  const opened = await threadA.call("open", { path: "/search" });
+  assert.ok(opened.session);
+
+  const busyProfiles = await threadB.profiles();
+  assert.equal(busyProfiles[0]?.state, "busy");
+  assert.equal(busyProfiles[0]?.resumable, false);
+  assert.match(busyProfiles[0]?.guidance ?? "", /existing session|another profile/i);
+  const serialized = JSON.stringify(busyProfiles);
+  assert.doesNotMatch(serialized, new RegExp(opened.session));
+  assert.doesNotMatch(serialized, /alpha@example\.test/);
+  assert.doesNotMatch(serialized, /\/search/);
+
+  const stolen = await threadB.call("open", { resume: true }, true);
+  assert.equal(stolen.refused, true);
+  assert.equal(stolen.session, undefined);
+  assert.equal(stolen.view, undefined);
+  assert.doesNotMatch(JSON.stringify(stolen), new RegExp(opened.session));
+
+  const wrongSession = await threadB.call("open", { resume: true, session: randomUUID() }, true);
+  assert.equal(wrongSession.refused, true);
+
+  const profile = f.registry.profiles.get("alpha")!;
+  await profile.take();
+  const duringHuman = await threadB.profiles();
+  assert.equal(duringHuman[0]?.state, "human");
+  assert.equal(duringHuman[0]?.resumable, false);
+  profile.handBack();
+  const stealAfterHandback = await threadB.call("open", { resume: true }, true);
+  assert.equal(stealAfterHandback.refused, true);
+  const rightful = await threadA.call("open", { resume: true, session: opened.session });
+  assert.equal(rightful.recovered, "live");
+  assert.equal(rightful.session, opened.session);
+
+  await threadA.call("close", { session: opened.session });
+  const staleLiveResume = await threadA.call("open", { resume: true, session: opened.session }, true);
+  assert.equal(staleLiveResume.refused, true);
+  assert.match(staleLiveResume.error ?? "", /no longer active/i);
+  const relaunched = await threadB.call("open", { resume: true });
+  assert.equal(relaunched.recovered, "relaunch");
+  assert.ok(relaunched.session && relaunched.session !== opened.session);
+});
+
+test("query-bearing landing persists sanitized path with drop indicator while preserving live query, and incidental 2FA/inbox pass", async t => {
+  const f = await fixture(t);
+  const client = await f.client();
+  const login = await client.call("open", { path: "/login" });
+  const signedIn = await client.call("run", {
+    session: login.session,
+    revision: login.revision,
+    steps: [
+      { action: "fill", ref: ref(login.view!, "textbox Email"), value: "synthetic@example.test" },
+      { action: "click", ref: ref(login.view!, "button Log in") },
+    ],
+    expect: { signedIn: true, path: "/account" },
+  });
+  assert.equal(signedIn.outcome?.verified, true);
+
+  const queryLanding = await client.call("run", {
+    session: login.session,
+    revision: signedIn.revision,
+    navigate: "/account?tab=billing&secret=dropme",
+    expect: { signedIn: true, path: "/account", text: "Query: ?tab=billing&secret=dropme" },
+  });
+  assert.equal(queryLanding.outcome?.verified, true);
+  assert.equal(queryLanding.resumeDropped, "query");
+  assert.match(queryLanding.view ?? "", /Query: \?tab=billing&secret=dropme/);
+
+  const liveCheck = await client.call("open", { resume: true, session: login.session });
+  assert.equal(liveCheck.recovered, "live");
+  assert.match(liveCheck.view ?? "", /Query: \?tab=billing&secret=dropme/);
+
+  const settings = await client.call("run", {
+    session: login.session,
+    revision: liveCheck.revision,
+    navigate: "/settings",
+    expect: { path: "/settings", text: "Security & 2FA" },
+  });
+  assert.equal(settings.outcome?.state, "signed_in");
+  assert.equal(settings.outcome?.verified, true);
+
+  const inbox = await client.call("run", {
+    session: login.session,
+    revision: settings.revision,
+    navigate: "/inbox",
+    expect: { path: "/inbox", text: "verification code" },
+  });
+  assert.equal(inbox.outcome?.state, "uncertain");
+  assert.equal(inbox.outcome?.verified, true);
+
+  const inboxSignedIn = await client.call("run", {
+    session: login.session,
+    expect: { signedIn: true, path: "/inbox" },
+  }, true);
+  assert.equal(inboxSignedIn.outcome?.verified, false);
+
+  const backToQuery = await client.call("run", {
+    session: login.session,
+    revision: inboxSignedIn.revision,
+    navigate: "/account?tab=billing",
+    expect: { signedIn: true, path: "/account" },
+  });
+  assert.equal(backToQuery.resumeDropped, "query");
+
+  await client.call("close", { session: login.session });
+  await f.restart();
+
+  const next = await f.client();
+  const restarted = await next.call("open", {
+    resume: true,
+    expect: { signedIn: true, path: "/account", text: "Query: none" },
+  });
+  assert.equal(restarted.recovered, "relaunch");
+  assert.equal(restarted.resumeDropped, "query");
+  assert.equal(restarted.outcome?.verified, true);
+  assert.match(restarted.notice ?? "", /sanitized path|query/i);
+});
+
+test("challenge and handback hold the lease for 3x idleMs without polling while staying bounded", async t => {
+  const f = await fixture(t, 200);
+  const client = await f.client();
+  const profile = f.registry.profiles.get("alpha")!;
+
+  const challenged = await client.call("open", { path: "/challenge" });
+  assert.equal(challenged.outcome?.state, "challenge");
+  assert.ok(challenged.session);
+  await new Promise(resolve => setTimeout(resolve, 350));
+  assert.equal(profile.session, challenged.session);
+
+  await profile.take();
+  profile.handBack();
+  await new Promise(resolve => setTimeout(resolve, 350));
+  assert.equal(profile.session, challenged.session);
+
+  const resumed = await client.call("open", { resume: true, session: challenged.session });
+  assert.equal(resumed.recovered, "live");
+  const moved = await client.call("run", { session: challenged.session, revision: resumed.revision, navigate: "/next" });
+  assert.match(moved.view ?? "", /Arrived/);
+  for (let i = 0; i < 20 && profile.session; i++) {
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  assert.equal(profile.session, undefined);
+});
+
+test("1 MiB file transfers via local CLI helper keep agent context <1 KB per call with session isolation", async t => {
+  const f = await fixture(t);
+  const client = await f.client();
+  const other = await f.client(f.b);
+  const opened = await client.call("open", { path: "/files-demo" });
+  assert.ok(opened.session && opened.view && opened.revision);
+
+  const work = await mkdtemp(join(tmpdir(), "browsa-cli-"));
+  t.after(() => rm(work, { recursive: true, force: true }));
+  const srcPath = join(work, "payload-1mib.bin");
+  const dstPath = join(work, "downloaded-1mib.bin");
+  const uploadPayload = randomBytes(1024 * 1024);
+  const uploadSha = createHash("sha256").update(uploadPayload).digest("hex");
+  await writeFile(srcPath, uploadPayload);
+
+  const helper = resolve("scripts/file.ts");
+  const env = { ...process.env, BROWSA_MCP_URL: f.url.href, BROWSA_TOKEN: f.a };
+
+  const { stdout: upOut } = await execFileAsync(process.execPath, [helper, "upload", opened.session, srcPath], { env });
+  assert.ok(Buffer.byteLength(upOut) < 1024);
+  const staged = JSON.parse(upOut) as { file: string; name: string; size: number };
+  assert.equal(staged.name, "payload-1mib.bin");
+  assert.equal(staged.size, 1024 * 1024);
+
+  const uploadArgs = {
+    session: opened.session,
+    revision: opened.revision,
+    steps: [{ action: "upload", ref: ref(opened.view, "button Attach file"), file: staged.file }],
+    waitFor: { text: `Uploaded payload-1mib.bin ${1024 * 1024} ${uploadSha}` },
+  };
+  assert.ok(Buffer.byteLength(JSON.stringify(uploadArgs)) < 1024);
+  const uploaded = await client.call("run", uploadArgs);
+  assert.ok(Buffer.byteLength(JSON.stringify(uploaded)) < 1024);
+  assert.equal(uploaded.completed, 1);
+
+  const downloadArgs = {
+    session: opened.session,
+    revision: uploaded.revision,
+    download: { ref: ref(uploaded.view!, "link Download 1 MiB") },
+  };
+  const downloaded = await client.call("run", downloadArgs);
+  assert.ok(Buffer.byteLength(JSON.stringify(downloaded)) < 1024);
+  assert.equal(downloaded.file?.name, "big-1mib.bin");
+  assert.equal(downloaded.file?.size, 1024 * 1024);
+  assert.equal(downloaded.file?.data, undefined);
+
+  const { stdout: downOut } = await execFileAsync(process.execPath, [helper, "download", opened.session, "big-1mib.bin", dstPath], { env });
+  assert.ok(Buffer.byteLength(downOut) < 1024);
+  const saved = JSON.parse(downOut) as { saved: string; name: string; size: number; sha256: string };
+  assert.equal(saved.size, 1024 * 1024);
+  const expectedDownSha = createHash("sha256").update(Buffer.alloc(1024 * 1024, 0x6b)).digest("hex");
+  assert.equal(saved.sha256, expectedDownSha);
+  assert.equal((await readFile(dstPath)).length, 1024 * 1024);
+
+  const wrongUser = await fetch(new URL("/files/download", f.url), {
+    headers: { Authorization: `Bearer ${f.b}`, "X-Browsa-Session": opened.session, "X-Browsa-Filename": "big-1mib.bin" },
+  });
+  assert.equal(wrongUser.status, 404);
+  const traversal = await fetch(new URL("/files/download", f.url), {
+    headers: { Authorization: `Bearer ${f.a}`, "X-Browsa-Session": opened.session, "X-Browsa-Filename": "../etc/passwd" },
+  });
+  assert.equal(traversal.status, 400);
+  const missingFile = await client.call("run", {
+    session: opened.session,
+    revision: downloaded.revision,
+    steps: [{ action: "upload", ref: ref(downloaded.view!, "button Attach file"), file: randomUUID() }],
+  }, true);
+  assert.equal(missingFile.refused, true);
+  assert.equal(missingFile.completed, 0);
+
+  await other.close();
+  await client.call("close", { session: opened.session });
+  const afterClose = await fetch(new URL("/files/download", f.url), {
+    headers: { Authorization: `Bearer ${f.a}`, "X-Browsa-Session": opened.session, "X-Browsa-Filename": "big-1mib.bin" },
+  });
+  assert.equal(afterClose.status, 404);
+});
+
+test("long-page deltas, group-matched controls+find, select by label/value, and pre-input refusal vs uncertain write", async t => {
+  const f = await fixture(t);
+  const client = await f.client();
+  const orders = await client.call("open", { path: "/orders" });
+  assert.ok(orders.session && orders.view && orders.nextOffset && orders.total && orders.total > 1000);
+  const firstApprove = ref(orders.view, "button Approve");
+
+  const delta = await client.call("run", {
+    session: orders.session,
+    revision: orders.revision,
+    mode: "changes",
+    steps: [{ action: "click", ref: firstApprove }],
+  });
+  assert.equal(delta.mode, "changes");
+  assert.match(delta.view ?? "", /cell Approved/);
+  assert.ok((delta.view?.length ?? 0) < 200);
+
+  const controlsFound = await client.call("run", {
+    session: orders.session,
+    mode: "controls",
+    find: "#1187",
+  });
+  assert.equal(controlsFound.mode, "controls");
+  assert.match(controlsFound.view ?? "", /button Approve/);
+  assert.match(controlsFound.view ?? "", /link Details/);
+  assert.doesNotMatch(controlsFound.view ?? "", /cell #1187/);
+
+  const staleRefusal = await client.call("run", {
+    session: orders.session,
+    revision: orders.revision,
+    steps: [{ action: "click", ref: firstApprove }],
+  }, true);
+  assert.equal(staleRefusal.refused, true);
+  assert.equal(staleRefusal.uncertain, undefined);
+  assert.equal(staleRefusal.completed, 0);
+
+  const search = await client.call("run", {
+    session: orders.session,
+    revision: controlsFound.revision,
+    navigate: "/search",
+  });
+  const byValue = await client.call("run", {
+    session: orders.session,
+    revision: search.revision,
+    steps: [
+      { action: "select", ref: ref(search.view!, "combobox Status"), value: "closed" },
+      { action: "fill", ref: ref(search.view!, "searchbox Query"), value: "tea" },
+      { action: "press", ref: ref(search.view!, "searchbox Query"), key: "Enter" },
+    ],
+  });
+  assert.match(byValue.view ?? "", /Results for tea \(closed\)/);
 });

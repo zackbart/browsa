@@ -1,29 +1,48 @@
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
+import { rm } from "node:fs/promises";
 import { createServer, type Socket } from "node:net";
 import { z } from "zod";
 
-export const bridge = "/tmp/browsa-sign-in.sock";
+export const bridge = "/tmp/browsa-secret.sock";
+export const secretField = z.enum(["username", "password", "otp"]);
+export const secretItem = z.string().regex(/^[a-zA-Z0-9_-]{4,64}$/);
+export const httpsOrigin = z.url({ protocol: /^https$/ }).refine(raw => {
+  const url = new URL(raw);
+  return raw === url.origin && !url.port && url.hostname.includes(".");
+});
+
 const delivery = z.strictObject({
   id: z.uuid(),
-  reason: z.enum(["rule_denied", "vault_failed", "invalid_rules"]).optional(),
-  code: z.string().regex(/^\d{6,8}$/).optional(),
-  account: z.strictObject({
-    otpPath: z.string().regex(/^\/(?!\/)[^?#\\]*$/).max(500).optional(),
-    flow: z.enum(["form", "dialog"]),
-    username: z.string().min(1).max(1024),
-    password: z.string().min(1).max(4096),
-    landing: z.string().regex(/^\/(?!\/)[^?#\\]*$/).max(500),
+  reason: z.enum(["rule_denied", "origin_denied", "field_denied", "vault_failed", "invalid_rules"]).optional(),
+  secret: z.strictObject({
+    origin: httpsOrigin,
+    value: z.string().min(1).max(4096),
   }).optional(),
 });
 
 type Delivery = z.infer<typeof delivery>;
-type Account = NonNullable<Delivery["account"]> & { getCode?: () => Promise<string | undefined> };
-type Refusal = NonNullable<Delivery["reason"]> | "no_worker" | "worker_unavailable";
-type Login = { renew?: true; profile: string; identity: string; url: string; flow: "form" | "dialog" };
-export type ResolveLogin = (login: Login, signal: AbortSignal, refused?: (reason: Refusal) => void) => Promise<Account | undefined>;
+export type SecretField = z.infer<typeof secretField>;
+export type SecretRefusal = NonNullable<Delivery["reason"]> | "no_worker" | "worker_unavailable";
+export type SecretRequest = {
+  identity: string;
+  profile: string;
+  origin: string;
+  item: string;
+  field: SecretField;
+};
+type ResolvedSecret = {
+  origin: string;
+  value: string;
+};
+export type ResolveSecret = (
+  request: SecretRequest,
+  signal: AbortSignal,
+  refused?: (reason: SecretRefusal) => void,
+) => Promise<ResolvedSecret | undefined>;
 
 export async function credentialBridge(path = bridge) {
+  await rm(path, { force: true }).catch(() => {});
   let worker: Socket | undefined;
   const pending = new Map<string, (result?: Delivery) => void>();
   const server = createServer(socket => {
@@ -54,39 +73,47 @@ export async function credentialBridge(path = bridge) {
   });
   server.listen(path);
   await once(server, "listening");
-  const request = (login: Login & { otpPath?: string }, signal: AbortSignal) => new Promise<Delivery | undefined>(done => {
+  const request = (job: SecretRequest, signal: AbortSignal) => new Promise<Delivery | undefined>(done => {
     if (!worker || worker.destroyed || signal.aborted) return done(undefined);
     const id = randomUUID();
     const cancel = () => finish(undefined);
     const timer = setTimeout(cancel, 14000);
-    function finish(account?: Delivery) {
+    function finish(result?: Delivery) {
       clearTimeout(timer);
       signal.removeEventListener("abort", cancel);
       pending.delete(id);
-      done(account);
+      done(result);
     }
     pending.set(id, finish);
     signal.addEventListener("abort", cancel, { once: true });
-    worker.write(JSON.stringify({ ...login, id }) + "\n");
+    worker.write(JSON.stringify({ ...job, id }) + "\n");
   });
-  const resolve: ResolveLogin = async (login, signal, refused) => {
+  const resolve: ResolveSecret = async (job, signal, refused) => {
     if (!worker || worker.destroyed) {
       refused?.("no_worker");
       return;
     }
-    const result = await request(login, signal);
-    if (!result?.account) {
+    const result = await request(job, signal);
+    if (!result?.secret) {
       refused?.(result?.reason ?? "worker_unavailable");
       return;
     }
-    const { otpPath } = result.account;
-    if (!otpPath || login.flow !== "dialog") return result.account;
-    let used = false;
-    return { ...result.account, async getCode() {
-      if (used) return;
-      used = true;
-      return (await request({ ...login, otpPath }, signal))?.code;
-    } };
+    if (result.secret.origin !== job.origin) {
+      refused?.("origin_denied");
+      return;
+    }
+    if (job.field === "otp" && !/^\d{6,8}$/.test(result.secret.value)) {
+      refused?.("vault_failed");
+      return;
+    }
+    return result.secret;
   };
-  return { resolve, close() { worker?.destroy(); server.close(); } };
+  return {
+    resolve,
+    close() {
+      worker?.destroy();
+      server.close();
+      void rm(path, { force: true }).catch(() => {});
+    },
+  };
 }

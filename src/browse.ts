@@ -1,15 +1,31 @@
-import { submitLogin, type LoginStatus } from "./signin.ts";
-import type { ResolveLogin } from "./credentials.ts";
 import { ariaTree } from "./aria.ts";
-import type { Relay } from "./relay.ts";
+import type { ResolveSecret, SecretField } from "./credentials.ts";
+import { listDownloads, readDownloadChunk, resolveStagedUpload, snapshotDownloads, waitForNewDownload } from "./files.ts";
+import { allowedUrl, resolveTargetUrl } from "./network.ts";
 import type { Input } from "./profile.ts";
-import type { Step, Wait, TabCommand } from "./tab.ts";
+import type { Relay } from "./relay.ts";
+import { hasVisibleSecretInput, inspectSecretField, performSecretFill, type SecretCheck, type SecretInput } from "./secret.ts";
+import type { Step, TabCommand, Wait } from "./tab.ts";
+
+export class PreInputError extends Error {}
+
+function safeTabTitle(raw: string | undefined) {
+  if (!raw) return;
+  let clean = raw.replace(/\s+/g, " ").trim();
+  if (!clean) return;
+  if (/^https?:\/\//i.test(clean) && URL.canParse(clean)) {
+    const parsed = new URL(clean);
+    clean = `${parsed.origin}${parsed.pathname}`;
+  }
+  return clean.length > 120 ? clean.slice(0, 119) + "…" : clean;
+}
 
 export class BrowsePage {
   #relay: Relay;
   #tab: number;
   #url: string;
-  #sites: ReadonlySet<string>;
+  #sites: ReadonlySet<string> | undefined;
+  #knownTabs: Set<number>;
   onNavigation = () => {};
   notice = "";
   httpStatus: number | undefined;
@@ -27,27 +43,31 @@ export class BrowsePage {
     }
   }
 
-  private constructor(relay: Relay, tab: number, url: string, sites: ReadonlySet<string>) {
+  private constructor(relay: Relay, tab: number, url: string, sites?: ReadonlySet<string>) {
     this.#relay = relay;
     this.#tab = tab;
     this.#url = url;
     this.#sites = sites;
+    this.#knownTabs = new Set([tab]);
   }
 
-  static async open(relay: Relay, url: string, sites: ReadonlySet<string>) {
-    if (!sites.has(new URL(url).origin)) throw new Error("Outside profile");
+  static async open(relay: Relay, url: string, sites?: ReadonlySet<string>, signal?: AbortSignal) {
+    if (!allowedUrl(url, sites)) throw new Error("Outside profile");
     const { structuredContent: result } = await relay.call("navigate", {
-      url, group: "browsa", allowedOrigins: [...sites], waitUntil: "domcontentloaded", timeout: 20000, keepOpen: true,
-    }, 24000);
-    if (!result?.tab || !result.url || !sites.has(new URL(result.url).origin)) throw new Error("Navigation failed");
+      url, group: "browsa", ...(sites ? { allowedOrigins: [...sites] } : {}),
+      waitUntil: "domcontentloaded", timeout: 20000, keepOpen: true,
+    }, 24000, signal);
+    if (!result?.tab || !result.url || !allowedUrl(result.url, sites)) throw new Error("Navigation failed");
     const page = new BrowsePage(relay, result.tab, result.url, sites);
     page.#outcome(result);
-    await relay.call("emulate", { tab: result.tab, viewport: { width: 1280, height: 720 } });
+    await relay.call("emulate", { tab: result.tab, viewport: { width: 1280, height: 720 } }, 10000, signal);
     return page;
   }
 
   url() { return this.#url; }
   isClosed() { return this.#relay.isClosed(); }
+  downloadsDir() { return this.#relay.downloads; }
+  uploadsDir() { return this.#relay.uploads; }
 
   #update(url: string, navigated = false) {
     if (navigated || url !== this.#url) {
@@ -57,83 +77,109 @@ export class BrowsePage {
       this.challenge = undefined;
       this.onNavigation();
     }
-    if (!this.#sites.has(new URL(url).origin)) throw new Error("Blocked page");
+    if (!allowedUrl(url, this.#sites)) throw new Error("Blocked page");
   }
 
-  async #current() {
-    const reply = await this.#relay.call("tabs", { action: "list" });
-    const current = reply.structuredContent?.tabs?.find(t => t.tab === this.#tab);
+  async #current(signal?: AbortSignal) {
+    const reply = await this.#relay.call("tabs", { action: "list" }, 10000, signal);
+    const allTabs = reply.structuredContent?.tabs ?? [];
+    const current = allTabs.find(t => t.tab === this.#tab);
     if (!current) throw new Error("Missing browser tab");
     this.#update(current.url);
+    const opened: number[] = [];
+    for (const item of allTabs) {
+      if (item.tab === this.#tab || this.#knownTabs.has(item.tab)) continue;
+      if (!allowedUrl(item.url, this.#sites)) continue;
+      this.#knownTabs.add(item.tab);
+      opened.push(item.tab);
+    }
+    if (opened.length && !this.notice) {
+      this.notice = opened.length === 1
+        ? `New tab opened (id ${opened[0]}). Use tab: "list" or tab: ${opened[0]} to switch.`
+        : `${opened.length} new tabs opened. Use tab: "list" to inspect or switch.`;
+    }
     return current;
   }
 
-  async #tabs() {
-    const result = await this.#relay.call("tabs", { action: "list", group: "browsa" });
-    return (result.structuredContent?.tabs ?? []).filter(item => {
-      if (!URL.canParse(item.url)) return false;
-      const url = new URL(item.url);
-      return url.protocol === "https:" && this.#sites.has(url.origin) && !url.username && !url.password;
-    });
+  async #tabs(signal?: AbortSignal) {
+    const result = await this.#relay.call("tabs", { action: "list", group: "browsa" }, 10000, signal);
+    return (result.structuredContent?.tabs ?? []).filter(item => Boolean(allowedUrl(item.url, this.#sites)));
   }
 
-  async tabs(command: TabCommand, origin: string) {
-    let tabs = await this.#tabs();
+  async tabs(command: TabCommand, origin: string, signal?: AbortSignal) {
+    let tabs = await this.#tabs(signal);
     if (command !== "list") {
       if (typeof command === "object") {
-        const url = new URL(command.open, origin);
-        if (url.origin !== origin || url.username || url.password || tabs.length >= 12) throw new Error("Tab refused");
-        const page = await BrowsePage.open(this.#relay, url.href, this.#sites);
+        const base = origin || (URL.canParse(this.#url) ? new URL(this.#url).origin : undefined);
+        const url = resolveTargetUrl(command.open, base, this.#sites);
+        if (!url || tabs.length >= 12) throw new PreInputError("Tab refused");
+        const page = await BrowsePage.open(this.#relay, url.href, this.#sites, signal);
         this.#tab = page.#tab;
+        this.#knownTabs.add(page.#tab);
         this.#update(page.url(), true);
         this.httpStatus = page.httpStatus;
         this.challenge = page.challenge;
         this.notice = page.notice;
       } else {
         const selected = tabs.find(t => command === "close" ? t.tab !== this.#tab : t.tab === command);
-        if (!selected) throw new Error("No matching tab");
-        if (command === "close") await this.#relay.call("tabs", { action: "close", tab: this.#tab });
+        if (!selected) throw new PreInputError("No matching tab");
+        if (command === "close") {
+          this.#knownTabs.delete(this.#tab);
+          await this.#relay.call("tabs", { action: "close", tab: this.#tab }, 10000, signal);
+        }
         this.#tab = selected.tab;
         this.#update(selected.url, true);
       }
-      tabs = await this.#tabs();
+      tabs = await this.#tabs(signal);
     }
+    for (const t of tabs) this.#knownTabs.add(t.tab);
     return tabs.map(t => {
       const url = new URL(t.url);
-      return { id: t.tab, url: (url.origin + url.pathname).slice(0, 500), current: t.tab === this.#tab };
+      const title = safeTabTitle(t.title);
+      return {
+        id: t.tab,
+        url: (url.origin + url.pathname).slice(0, 500),
+        ...(title ? { title } : {}),
+        current: t.tab === this.#tab,
+      };
     });
   }
 
-  async download(url: string) {
-    const current = await this.#current();
-    if (new URL(current.url).origin !== new URL(url).origin) throw new Error("Outside profile");
-    const reply = await this.#relay.call("eval", {
-      tab: this.#tab, expression: fetchFile.toString(), arg: { url }, timeout: 10000,
-    }, 12000);
-    const data = reply.structuredContent?.value;
-    if (typeof data !== "string" || Buffer.from(data, "base64").toString("base64") !== data ||
-        Buffer.byteLength(data, "base64") > 32768) throw new Error("Download failed");
-    return data;
+  listDownloads() {
+    return listDownloads(this.#relay.downloads);
   }
 
-  async capture() {
-    const before = await this.#current();
-    const result = await this.#relay.call("snapshot", { tab: this.#tab, mode: "aria", depth: 16, timeout: 5000 });
-    const { url, title } = await this.#current();
+  readDownload(name: string, offset = 0) {
+    return readDownloadChunk(this.#relay.downloads, name, offset);
+  }
+
+  async clickDownload(ref: string, signal: AbortSignal) {
+    const previous = this.#url;
+    await this.#current(signal);
+    if (this.#url !== previous) throw new PreInputError("Page changed before input. Observe again.");
+    const before = await snapshotDownloads(this.#relay.downloads);
+    await this.#relay.call("click", { tab: this.#tab, ref, timeout: 3000 }, 10000, signal);
+    return waitForNewDownload(this.#relay.downloads, before, signal);
+  }
+
+  async capture(signal?: AbortSignal) {
+    const before = await this.#current(signal);
+    const result = await this.#relay.call("snapshot", { tab: this.#tab, mode: "aria", depth: 16, timeout: 5000 }, 10000, signal);
+    const { url, title } = await this.#current(signal);
     if (before.url !== url) throw new Error("Page changed");
     const text = result.content.find(part => part.type === "text")?.text;
     if (text === undefined) throw new Error("Snapshot failed");
     return { tree: ariaTree(text), title, truncated: text.includes("- ... truncated:") };
   }
 
-  async navigate(url: string) {
-    if (url !== "back" && !this.#sites.has(new URL(url).origin)) throw new Error("Outside profile");
+  async navigate(url: string, signal?: AbortSignal) {
+    if (url !== "back" && !allowedUrl(url, this.#sites)) throw new Error("Outside profile");
     const target = url === "back" ? { action: "back" } : { url };
     const reply = await this.#relay.call("navigate", {
       tab: this.#tab, ...target, waitUntil: "domcontentloaded", timeout: 15000,
-    }, 19000);
+    }, 19000, signal);
     if (reply.structuredContent?.url) this.#update(reply.structuredContent.url);
-    else await this.#current();
+    else await this.#current(signal);
     this.notice = "";
     this.httpStatus = undefined;
     this.challenge = undefined;
@@ -142,32 +188,97 @@ export class BrowsePage {
 
   diagnostics() { return this.#relay.diagnostics(); }
 
-  async signIn(status: LoginStatus, resolve: ResolveLogin, owner: { profile: string; identity: string }, signal: AbortSignal) {
-    const url = this.#url;
-    if ((await this.#current()).url !== url || this.challenge?.status === "blocked") return;
-    const next = await submitLogin(this.#relay, this.#tab, url, resolve, owner, signal, status);
-    if (!next) return;
-    signal.throwIfAborted();
-    await this.navigate(next.href);
-    return next.pathname;
+  async fillSecret(
+    targetRef: string,
+    input: SecretInput,
+    owner: { identity: string; profile: string },
+    resolve: ResolveSecret,
+    signal: AbortSignal,
+    onBeforeFill?: (secret: string, url: string) => void,
+  ) {
+    const previous = this.#url;
+    await this.#current(signal);
+    if (this.#url !== previous) return { ok: false as const, reason: "page_changed" };
+    return performSecretFill({
+      allowLoopback: false,
+      sites: this.#sites,
+      currentUrl: async () => (await this.#current(signal)).url,
+      inspect: async (ref, expectedOrigin, field: SecretField, allowLoopback) => {
+        const reply = await this.#relay.call("eval", {
+          tab: this.#tab,
+          ref,
+          expression: inspectSecretField.toString(),
+          arg: { expectedOrigin, field, allowLoopback },
+          timeout: 4000,
+        }, 6000, signal);
+        const value = reply.structuredContent?.value;
+        if (value && typeof value === "object" && "ok" in value) return value as SecretCheck;
+        return { ok: false, reason: "wrong_field_type" };
+      },
+      fill: async (ref, value) => {
+        const { structuredContent: result } = await this.#relay.call("fill", {
+          tab: this.#tab, ref, value, timeout: 3000,
+        }, 10000, signal);
+        if (result) this.#update(result.url ?? this.#url, result.navigated);
+        if (result) this.#outcome(result);
+      },
+    }, targetRef, input, owner, resolve, signal, onBeforeFill);
   }
 
-  async act(step: Step, ref: string) {
+  async hasVisibleSecret() {
+    const reply = await this.#relay.call("eval", {
+      tab: this.#tab,
+      expression: `(${hasVisibleSecretInput.toString()})()`,
+      timeout: 3000,
+    }, 4000);
+    return reply.structuredContent?.value !== false;
+  }
+
+  async act(step: Step, ref?: string, signal?: AbortSignal) {
     const previous = this.#url;
-    await this.#current();
-    if (this.#url !== previous) throw new Error("Page changed");
-    const input = step.action === "upload" ? { files: [{ name: step.name, data: step.data }] }
-      : step.action === "select" ? { values: step.value, by: "value" }
-      : step.action === "press" ? { key: step.key }
-      : step.action === "fill" ? { value: step.value } : {};
-    const { structuredContent: result } = await this.#relay.call(step.action, { tab: this.#tab, ref, timeout: 3000, ...input });
-    if (result) this.#update(result.url ?? this.#url, result.navigated);
+    await this.#current(signal);
+    if (this.#url !== previous) throw new PreInputError("Page changed before input. Observe again.");
+    let input: Record<string, unknown>;
+    if (step.action === "upload") {
+      if ("file" in step) {
+        const staged = await resolveStagedUpload(this.#relay.uploads, step.file);
+        if (!staged) throw new PreInputError("Unknown staged file. Upload it to this session first.");
+        input = { files: [staged.path] };
+      } else {
+        input = { files: [{ name: step.name, data: step.data }] };
+      }
+    } else if (step.action === "select") {
+      input = { values: step.value };
+    } else if (step.action === "press") {
+      input = { key: step.key };
+    } else if (step.action === "fill") {
+      input = { value: step.value };
+    } else if (step.action === "type") {
+      input = { text: step.value };
+    } else if (step.action === "scroll") {
+      input = {
+        ...(step.deltaX !== undefined ? { deltaX: step.deltaX } : {}),
+        ...(step.deltaY !== undefined ? { deltaY: step.deltaY } : {}),
+        ...(step.to !== undefined ? { to: step.to } : {}),
+      };
+    } else {
+      input = {};
+    }
+    const { structuredContent: result } = await this.#relay.call(step.action, {
+      tab: this.#tab, ...(ref ? { ref } : {}), timeout: 5000, ...input,
+    }, 16000, signal);
+    if (result?.pending) {
+      await this.#relay.call("wait_for", { tab: this.#tab, load: "domcontentloaded", timeout: 8000 }, 10000, signal).catch(() => {});
+      await this.#current(signal);
+    } else if (result) {
+      this.#update(result.url ?? this.#url, result.navigated);
+    }
     if (result) this.#outcome(result);
   }
 
-  async wait({ text, exact = true, state, timeoutMs = 5000 }: Wait) {
+  async wait({ text, exact = true, state, timeoutMs = 5000 }: Wait, signal?: AbortSignal) {
     const condition = state === "hidden" ? { textGone: text } : { text };
-    await this.#relay.call("wait_for", { tab: this.#tab, ...condition, exact, timeout: timeoutMs }, timeoutMs + 2500);
+    await this.#relay.call("wait_for", { tab: this.#tab, ...condition, exact, timeout: timeoutMs }, timeoutMs + 2500, signal);
   }
 
   async frame() {
@@ -189,22 +300,5 @@ export class BrowsePage {
       case "text": await this.#relay.call("type", { tab, text: event.value }); break;
     }
     await this.#current();
-  }
-}
-
-async function fetchFile(_: unknown, { url }: { url: string }) {
-  if (location.origin !== new URL(url).origin || window !== top) return;
-  const response = await fetch(url, { mode: "same-origin", redirect: "error", signal: AbortSignal.timeout(8000) });
-  const reader = response.body?.getReader();
-  if (!response.ok || !reader) return;
-  let result = "";
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) return btoa(result);
-    if (result.length + value.length > 32768) {
-      await reader.cancel();
-      return;
-    }
-    result += String.fromCharCode(...value);
   }
 }

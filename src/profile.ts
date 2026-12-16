@@ -1,21 +1,28 @@
-import { basename } from "node:path";
-import type { ResolveLogin } from "./credentials.ts";
-import { setTimeout as delay } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
-import { mkdir } from "node:fs/promises";
+import { mkdir, mkdtemp, rename, rm, stat, unlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { chromium, type BrowserContext } from "playwright-core";
-import { Tab, type runInput } from "./tab.ts";
-import { launchRelay } from "./relay.ts";
-import { BrowsePage } from "./browse.ts";
-import { siteProxy } from "./network.ts";
-import { type Expect } from "./state.ts";
-import { type ViewMode } from "./view.ts";
 import { z } from "zod";
+import { BrowsePage } from "./browse.ts";
+import type { ResolveSecret } from "./credentials.ts";
+import { MAX_FILE_BYTES, pruneDownloads, readDownloadBytes, safeDownloadName, stageUpload } from "./files.ts";
+import { allowedUrl, resolveTargetUrl, siteProxy } from "./network.ts";
+import { launchRelay } from "./relay.ts";
+import { type Expect, reusablePath } from "./state.ts";
+import { Tab, type runInput } from "./tab.ts";
+import { type ViewMode } from "./view.ts";
+
+type SavedRecovery = {
+  path: string;
+  dropped: boolean;
+};
 
 type Recovery = {
-  load(caller: string): string;
-  save(caller: string, path: string): void;
+  load(caller: string): SavedRecovery;
+  save(caller: string, target: string, dropped: boolean): void;
 };
 
 type ViewOptions = {
@@ -56,15 +63,16 @@ export class Profile {
   readonly origin: string;
   readonly idleMs: number;
   readonly fixture: boolean;
-  readonly sites: ReadonlySet<string>;
+  readonly sites: ReadonlySet<string> | undefined;
   #active: { context: Pick<BrowserContext, "close">; tab: Tab } | undefined;
-  #signingIn = false;
+  #fillingSecret = false;
   #pending: Promise<unknown> | undefined;
   #expiry: NodeJS.Timeout | undefined;
   #controller = new AbortController();
   #control: string | undefined;
   #ending: Promise<void> | undefined;
   #owner: string | undefined;
+  #handoffHold = false;
   #recovery: Recovery;
 
   constructor(
@@ -79,16 +87,27 @@ export class Profile {
     this.origin = origin;
     this.idleMs = idleMs;
     this.fixture = fixture;
-    this.sites = new Set([origin, ...trusted]);
+    this.sites = origin ? new Set([origin, ...trusted]) : undefined;
     this.#recovery = recovery;
   }
 
-  #recordPath = (path: string) => {
-    if (this.#owner) this.#recovery.save(this.#owner, path);
+  #recordPath = (target: string, dropped: boolean) => {
+    if (this.#owner) this.#recovery.save(this.#owner, target, dropped);
   };
 
   get owner() { return this.#owner; }
   get session() { return this.#active?.tab.session; }
+
+  #loadValidRecovery(caller: string): SavedRecovery | undefined {
+    const saved = this.#recovery.load(caller);
+    if (!saved.path) return;
+    if (/[?#]/.test(saved.path)) return this.origin ? { path: "/", dropped: false } : undefined;
+    const resolved = resolveTargetUrl(saved.path, this.origin || undefined, this.sites);
+    if (!resolved || resolved.username || resolved.password || resolved.search || resolved.hash || !reusablePath(resolved.pathname)) {
+      return this.origin ? { path: "/", dropped: false } : undefined;
+    }
+    return saved;
+  }
 
   status() {
     return {
@@ -98,19 +117,55 @@ export class Profile {
     };
   }
 
+  describe(caller: string) {
+    const state = this.#ending ? "closing"
+      : this.#control ? "human"
+      : this.#active ? (this.#owner ? "busy" : "handback")
+      : this.#pending ? "starting"
+      : "idle";
+    const resumable = state === "handback" || (state === "idle" && Boolean(this.#loadValidRecovery(caller)));
+    const guidance = state === "busy"
+      ? "Active session holds lease. Reattach with your session via run or open(resume:true, session), wait, or use another profile."
+      : state === "human"
+      ? "Human in control. Wait for handback, then reattach with your session."
+      : state === "handback"
+      ? "Tab ready after human handback. Call open with resume:true (no path/url) to claim."
+      : state === "starting"
+      ? "Profile is starting. Wait briefly or use another profile."
+      : state === "closing"
+      ? "Profile is closing. Wait briefly and retry."
+      : !resumable
+      ? "Idle unrestricted profile. Pass an https:// url to open."
+      : undefined;
+    return {
+      sites: this.sites ? [...this.sites] : ("any_https" as const),
+      state,
+      resumable,
+      ...(guidance ? { guidance } : {}),
+    };
+  }
+
   #schedule() {
     clearTimeout(this.#expiry);
     if (this.#active && !this.#ending) {
-      this.#expiry = setTimeout(() => void this.end().catch(() => {}), this.#control ? this.idleMs * 3 : this.idleMs).unref();
+      const timeout = this.#control || this.#handoffHold ? this.idleMs * 3 : this.idleMs;
+      this.#expiry = setTimeout(() => void this.end().catch(() => {}), timeout).unref();
     }
   }
 
   async #exclusive(caller: string, session: string | undefined, action: () => Promise<unknown>) {
-    if (this.#ending || this.#pending) return { error: "Profile busy." };
-    if (this.#control) return { error: "Human in control. Wait for handback." };
-    if (!session && this.session && !this.#owner) return { error: "Tab ready after handback. Use open with resume: true and no path." };
+    if (this.#ending || this.#pending) return { error: "Profile busy. Retry shortly or use another profile.", refused: true as const };
+    if (this.#control) return { error: "Human in control. Wait for handback.", refused: true as const };
+    if (!session && this.session && !this.#owner) {
+      return { error: "Tab ready after handback. Use open with resume: true and no path or url.", refused: true as const };
+    }
     if (session !== this.session || (this.#owner && this.#owner !== caller)) {
-      return { error: session ? "Unknown session." : "Profile already in use." };
+      return {
+        error: session
+          ? "Unknown session."
+          : "Profile has an active session. Pass your existing session with resume: true (or call run with that session) to reattach; otherwise wait for it to close or use another profile.",
+        refused: true as const,
+      };
     }
     this.#owner = caller;
     clearTimeout(this.#expiry);
@@ -118,7 +173,10 @@ export class Profile {
     try {
       this.#pending = action();
       const result = await this.#pending;
-      return signal.aborted ? { error: "Control changed. Outcome unknown. Do not repeat writes." } : result;
+      if (!signal.aborted && this.#active) {
+        this.#handoffHold = this.#active.tab.inChallenge;
+      }
+      return signal.aborted ? { error: "Control changed. Outcome unknown. Do not repeat writes.", uncertain: true as const } : result;
     } finally {
       this.#pending = undefined;
       if (!this.#active) this.#owner = undefined;
@@ -128,23 +186,25 @@ export class Profile {
 
   #release(context: Pick<BrowserContext, "close">) {
     if (this.#active?.context !== context) return;
+    this.#active.tab.clearSecrets();
     this.#controller = new AbortController();
     this.#active = undefined;
     this.#control = undefined;
     this.#owner = undefined;
+    this.#handoffHold = false;
     clearTimeout(this.#expiry);
   }
 
-  async #launch(path: string, view?: ViewOptions) {
-    const url = new URL(path, this.origin);
-    if (url.origin !== this.origin || url.username || url.password) throw new Error("Outside profile origin");
+  async #launch(target: string, view?: ViewOptions) {
+    const url = resolveTargetUrl(target, this.origin || undefined, this.sites);
+    if (!url) throw new Error(this.origin ? "Outside profile origin" : "Invalid HTTPS URL");
     await mkdir(this.directory, { recursive: true, mode: 0o700 });
     if (!this.fixture && this.origin !== demoOrigin && process.env.BROWSA_ENGINE === "helium") {
       const signal = this.#controller.signal;
       const context = await launchRelay(this.directory, this.sites, signal, closed => this.#release(closed));
       try {
         signal.throwIfAborted();
-        const page = await BrowsePage.open(context, url.href, this.sites);
+        const page = await BrowsePage.open(context, url.href, this.sites, signal);
         const tab = new Tab(page, this.origin, this.sites, this.#recordPath);
         const result = await initialView(tab, signal, view, url.pathname);
         if (context.isClosed()) throw new Error("Browser closed");
@@ -156,27 +216,51 @@ export class Profile {
       }
     }
     const proxy = this.fixture ? undefined : await siteProxy(this.sites);
+    const downloadsDir = await mkdtemp(join(tmpdir(), "browsa-dl-"));
+    const uploadsDir = await mkdtemp(join(tmpdir(), "browsa-up-"));
     let context: BrowserContext | undefined;
     try {
       context = await chromium.launchPersistentContext(this.directory, {
         headless: false, chromiumSandbox: true,
         handleSIGINT: false, handleSIGTERM: false,
-        serviceWorkers: "block", acceptDownloads: false, viewport: { width: 1280, height: 720 },
+        serviceWorkers: "block", acceptDownloads: true, viewport: { width: 1280, height: 720 },
         ...(proxy ? { proxy: { server: proxy.url, bypass: "<-loopback>" } } : {}),
         args: ["--disable-quic", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"],
         env: { HOME: process.env.HOME, PATH: process.env.PATH, DISPLAY: process.env.DISPLAY, XAUTHORITY: process.env.XAUTHORITY },
       });
       context.on("close", () => {
         proxy?.close();
+        void rm(downloadsDir, { recursive: true, force: true }).catch(() => {});
+        void rm(uploadsDir, { recursive: true, force: true }).catch(() => {});
         if (context) this.#release(context);
       });
       context.setDefaultTimeout(2500);
       context.setDefaultNavigationTimeout(12000);
       const page = context.pages()[0] ?? await context.newPage();
-      const tab = new Tab(page, this.origin, this.sites, this.#recordPath);
+      page.on("download", download => {
+        void (async () => {
+          const suggested = download.suggestedFilename();
+          if (!safeDownloadName(suggested)) return download.cancel().catch(() => {});
+          const tempPath = join(downloadsDir, suggested + ".tmp");
+          const finalPath = join(downloadsDir, suggested);
+          try {
+            await download.saveAs(tempPath);
+            const info = await stat(tempPath);
+            if (info.size > MAX_FILE_BYTES) {
+              await unlink(tempPath).catch(() => {});
+              return;
+            }
+            await rename(tempPath, finalPath);
+            await pruneDownloads(downloadsDir);
+          } catch {
+            await unlink(tempPath).catch(() => {});
+          }
+        })();
+      });
+      const tab = new Tab(page, this.origin, this.sites, this.#recordPath, { fixture: this.fixture, downloadsDir, uploadsDir });
       await context.route("**/*", async route => {
         const request = route.request();
-        if (!this.sites.has(new URL(request.url()).origin)) {
+        if (!allowedUrl(request.url(), this.sites)) {
           if (!request.isNavigationRequest()) return route.abort();
           tab.notice = "Navigation blocked. This site is outside the profile’s trusted sites.";
           return route.fulfill({ status: 204 });
@@ -187,8 +271,8 @@ export class Profile {
         try {
           if (response.status() >= 300 && response.status() < 400) {
             const location = response.headers()["location"];
-            const target = location ? new URL(location, request.url()) : undefined;
-            if (!target || !this.sites.has(target.origin)) await route.abort();
+            const targetUrl = location ? new URL(location, request.url()) : undefined;
+            if (!targetUrl || !allowedUrl(targetUrl.href, this.sites)) await route.abort();
             else await route.fulfill({ response });
           } else await route.fulfill({ response });
         } finally {
@@ -207,51 +291,120 @@ export class Profile {
     } catch (error) {
       proxy?.close();
       await context?.close();
+      await rm(downloadsDir, { recursive: true, force: true }).catch(() => {});
+      await rm(uploadsDir, { recursive: true, force: true }).catch(() => {});
       throw error;
     }
   }
 
-  open(caller: string, path: string, view?: ViewOptions) {
-    return this.#exclusive(caller, undefined, () => this.#launch(path, view));
+  open(caller: string, target: string | undefined, view?: ViewOptions) {
+    const resolved = target ?? (this.origin ? "/" : "");
+    if (!resolved) return Promise.resolve({ error: "Pass an https:// url to open an unrestricted profile.", refused: true as const });
+    return this.#exclusive(caller, undefined, () => this.#launch(resolved, view));
   }
 
-  resume(caller: string, view?: ViewOptions, renew?: ResolveLogin) {
-    const session = this.session;
-    return this.#exclusive(caller, session, async () => {
-      const signal = this.#controller.signal;
-      const result = session ? await this.#active!.tab.run({
-        session,
-        ...(view?.mode ? { mode: renew ? "full" as const : view.mode } : {}),
-        ...(view?.find ? { find: view.find } : {}),
-        ...(view?.expect ? { expect: view.expect } : {}),
-      }, signal) : await this.#launch(this.#recovery.load(caller), view);
-      const recovered = session ? "live" : "relaunch";
-      if (!renew || !("revision" in result) || !result.outcome || !["signed_out", "expired"].includes(result.outcome.state)) {
-        return { ...result, recovered };
+  resume(caller: string, providedSession: string | undefined, view?: ViewOptions) {
+    if (this.#ending || this.#pending) {
+      return Promise.resolve({ error: "Profile busy. Retry shortly or use another profile.", refused: true as const });
+    }
+    if (this.#control) {
+      if (providedSession && (providedSession !== this.session || this.#owner !== caller)) {
+        return Promise.resolve({ error: "Unknown session.", refused: true as const });
       }
-      const tab = this.#active!.tab;
-      const owner = { profile: basename(this.directory), identity: caller };
-      const resolve: ResolveLogin = (job, signal, refused) => renew({ ...job, renew: true }, signal, refused);
-      this.#signingIn = true;
-      try {
-        const signed = await tab.run({ session: tab.session, revision: result.revision, signIn: true }, signal, { resolve, owner });
-        return { ...signed, recovered };
-      } finally {
-        this.#signingIn = false;
+      return Promise.resolve({ error: "Human in control. Wait for handback.", refused: true as const });
+    }
+    const activeSession = this.session;
+    if (activeSession) {
+      if (!this.#owner) {
+        if (providedSession && providedSession !== activeSession) {
+          return Promise.resolve({ error: "Unknown session.", refused: true as const });
+        }
+        return this.#exclusive(caller, activeSession, async () => {
+          const signal = this.#controller.signal;
+          const result = await this.#active!.tab.run({
+            session: activeSession,
+            ...(view?.mode ? { mode: view.mode } : {}),
+            ...(view?.find ? { find: view.find } : {}),
+            ...(view?.expect ? { expect: view.expect } : {}),
+          }, signal);
+          return { ...result, recovered: "live" as const };
+        });
       }
+      if (!providedSession) {
+        return Promise.resolve({
+          error: "Profile has an active session. Pass your existing session with resume: true (or call run with that session) to reattach; otherwise wait for it to close or use another profile.",
+          refused: true as const,
+        });
+      }
+      if (providedSession !== activeSession || this.#owner !== caller) {
+        return Promise.resolve({ error: "Unknown session.", refused: true as const });
+      }
+      return this.#exclusive(caller, providedSession, async () => {
+        const signal = this.#controller.signal;
+        const result = await this.#active!.tab.run({
+          session: providedSession,
+          ...(view?.mode ? { mode: view.mode } : {}),
+          ...(view?.find ? { find: view.find } : {}),
+          ...(view?.expect ? { expect: view.expect } : {}),
+        }, signal);
+        return { ...result, recovered: "live" as const };
+      });
+    }
+    if (providedSession) {
+      return Promise.resolve({
+        error: "Session is no longer active. Call open with resume: true and no session to relaunch at the last verified location, or open with a URL.",
+        refused: true as const,
+      });
+    }
+    return this.#exclusive(caller, undefined, async () => {
+      const saved = this.#loadValidRecovery(caller);
+      if (!saved) return { error: "No saved URL to resume. Pass an https:// url to open.", refused: true as const };
+      const result = await this.#launch(saved.path, view);
+      return {
+        ...result,
+        recovered: "relaunch" as const,
+        ...(saved.dropped ? {
+          resumeDropped: "query" as const,
+          notice: result.notice || "Resumed sanitized path; original query/fragment was not persisted.",
+        } : {}),
+      };
     });
   }
 
-  run(caller: string, input: z.infer<typeof runInput>, resolve?: ResolveLogin) {
+  run(caller: string, input: z.infer<typeof runInput>, resolve?: ResolveSecret) {
     return this.#exclusive(caller, input.session, async () => {
       const owner = { profile: basename(this.directory), identity: caller };
-      this.#signingIn = !!input.signIn;
+      this.#fillingSecret = Boolean(input.secret);
       try {
         return await this.#active?.tab.run(input, this.#controller.signal, resolve ? { resolve, owner } : undefined);
       } finally {
-        this.#signingIn = false;
+        this.#fillingSecret = false;
       }
     });
+  }
+
+  async stageUpload(caller: string, session: string, name: string, bytes: Buffer) {
+    const tab = this.#active?.tab;
+    if (!tab || this.#ending || this.#control || this.#owner !== caller || this.session !== session) {
+      throw new Error("Session unavailable");
+    }
+    const dir = tab.uploadsDir;
+    if (!dir) throw new Error("Uploads unavailable");
+    const staged = await stageUpload(dir, name, bytes);
+    this.#schedule();
+    return staged;
+  }
+
+  async readDownloadBytes(caller: string, session: string, name: string) {
+    const tab = this.#active?.tab;
+    if (!tab || this.#ending || this.#control || this.#owner !== caller || this.session !== session) {
+      throw new Error("Session unavailable");
+    }
+    const dir = tab.downloadsDir;
+    if (!dir) throw new Error("Downloads unavailable");
+    const file = await readDownloadBytes(dir, name);
+    this.#schedule();
+    return file;
   }
 
   close(caller: string, session: string) {
@@ -261,11 +414,13 @@ export class Profile {
     });
   }
 
-  async startHuman() {
+  async startHuman(url?: string) {
     if (this.#active || this.#pending || this.#ending) throw new Error("Busy");
+    const target = url ?? (this.origin ? "/" : "");
+    if (!target || !resolveTargetUrl(target, this.origin || undefined, this.sites)) throw new Error("Invalid URL");
     this.#control = randomUUID();
     try {
-      this.#pending = this.#launch("/");
+      this.#pending = this.#launch(target);
       await this.#pending;
     } finally {
       this.#pending = undefined;
@@ -289,13 +444,14 @@ export class Profile {
     this.#active.tab.invalidate();
     this.#active.tab.notice = "";
     this.#control = undefined;
+    this.#handoffHold = true;
     this.#controller = new AbortController();
     this.#schedule();
   }
 
   async home(control: string) {
     const tab = this.#active?.tab;
-    if (!tab || !control || control !== this.#control || this.#pending || this.#ending) throw new Error("Control unavailable");
+    if (!tab || !this.origin || !control || control !== this.#control || this.#pending || this.#ending) throw new Error("Control unavailable");
     tab.invalidate();
     try {
       this.#pending = tab.page instanceof BrowsePage ? tab.page.navigate(this.origin)
@@ -308,20 +464,26 @@ export class Profile {
   }
 
   async frame(session: string) {
-    const page = this.#active?.tab.page;
-    if (this.#signingIn || !page || this.session !== session || !this.sites.has(new URL(page.url()).origin)) throw new Error("No page");
-    if (page instanceof BrowsePage) {
-      const frame = await page.frame();
-      if (this.#signingIn || this.session !== session) throw new Error("Frame unavailable");
-      return frame;
+    const tab = this.#active?.tab;
+    const page = tab?.page;
+    if (this.#fillingSecret || !tab || !page || this.session !== session || !allowedUrl(page.url(), this.sites)) {
+      throw new Error("No page");
     }
-    return page.screenshot({ type: "jpeg", quality: 72, timeout: 2500 });
+    if (await tab.hasVisibleSecret()) throw new Error("Frame unavailable");
+    if (this.#fillingSecret || this.session !== session) throw new Error("Frame unavailable");
+    const frame = page instanceof BrowsePage
+      ? await page.frame()
+      : await page.screenshot({ type: "jpeg", quality: 72, timeout: 2500 });
+    if (this.#fillingSecret || this.session !== session || await tab.hasVisibleSecret()) {
+      throw new Error("Frame unavailable");
+    }
+    return frame;
   }
 
   async input(control: string, event: z.infer<typeof inputEvent>) {
     const page = this.#active?.tab.page;
     if (!page || !control || this.#control !== control || this.#pending || this.#ending ||
-      !this.sites.has(new URL(page.url()).origin)) throw new Error("Control unavailable");
+      !allowedUrl(page.url(), this.sites)) throw new Error("Control unavailable");
     const send = async () => {
       if (page instanceof BrowsePage) return page.input(event);
       switch (event.type) {
@@ -351,8 +513,10 @@ export class Profile {
     clearTimeout(this.#expiry);
     try {
       await this.#pending?.catch(() => {});
+      this.#active?.tab.clearSecrets();
       await this.#active?.context.close();
     } finally {
+      this.#active?.tab.clearSecrets();
       this.#controller = new AbortController();
       this.#ending = undefined;
     }

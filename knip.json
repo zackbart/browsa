@@ -5,9 +5,10 @@
     "test/*.test.ts",
     "test/bench.ts",
     "test/helium.ts",
+    "test/helium-workflow.ts",
     "ui/app.ts"
   ],
-  "ignoreBinaries": ["deadbolt"],
+  "ignoreBinaries": ["deadbolt", "openssl"],
   "project": [
     "src/**/*.ts",
     "scripts/**/*.ts",

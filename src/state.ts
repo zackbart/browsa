@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { allowedUrl } from "./network.ts";
 
 export type Row = {
   role: string;
@@ -7,6 +8,7 @@ export type Row = {
   ref: string | undefined;
   control: boolean;
   alert: boolean;
+  content?: boolean | undefined;
   group: number | undefined;
 };
 
@@ -17,7 +19,11 @@ export const expectSpec = z.strictObject({
   path: z.string().max(500).regex(/^\/(?!\/)[^?#\\]*$/).optional(),
   text: z.string().trim().min(1).max(250).optional(),
   absent: z.string().trim().min(1).max(250).optional(),
-}).refine(value => value.signedIn !== undefined || value.path !== undefined || value.text !== undefined || value.absent !== undefined);
+}).superRefine((value, ctx) => {
+  if (value.signedIn === undefined && value.path === undefined && value.text === undefined && value.absent === undefined) {
+    ctx.addIssue({ code: "custom", message: "expect requires at least one of signedIn, path, text, or absent." });
+  }
+});
 
 export type Expect = z.infer<typeof expectSpec>;
 
@@ -43,13 +49,28 @@ export type SignalInput = {
   expect?: Expect | undefined;
 };
 
-const authPathPattern = /(?:^|\/)(?:log[_-]?in|sign[_-]?in|auth(?:enticate)?|sso|oauth|session\/new)(?:\/|$)/i;
-const challengePattern = /\b(?:verify you(?:'re| are) human|human verification|verification required|complete (?:the )?challenge|security check|attention required|just a moment|checking your browser|captcha|cloudflare turnstile|one-time (?:code|passcode)|verification code|two-factor|2fa|multi-factor|mfa|approve (?:this )?sign[- ]?in|confirm your identity|are you a robot|unusual traffic)\b/i;
-const expiryPattern = /\b(?:session (?:has )?expired|expired session|you (?:have )?(?:been )?(?:signed|logged) out|signed out|logged out|sign in again|log in again|please sign in|please log in|authentication required|login required|sign[- ]?in required|not signed in|re-?authenticate|access token expired)\b/i;
+const authPathPattern = /(?:^|\/)(?:log[_-]?in|sign[_-]?in|auth(?:enticate|orize)?|sso|oauth2?|session\/new|consent)(?:\/|$)/i;
+const verifyPathPattern = /(?:^|\/)(?:verify|mfa|2fa|two[-_]?(?:factor|step)|otp|challenge|captcha|checkpoint)(?:\/|$)/i;
+const transientPathPattern = /(?:^|\/)(?:log[_-]?out|sign[_-]?out|callback|reset[_-]?password|forgot[_-]?password|magic[_-]?link|activate|confirm|redeem|invite|token|tokens|secret|code|ticket|nonce|redirect|return|finish|complete)(?:\/|$)/i;
+const jwtSegmentPattern = /^eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/;
+const paramSegmentPattern = /(?:^|[;&])(?:token|code|secret|key|auth|ticket|nonce|sig|signature|jwt)=/i;
+const hexTokenSegmentPattern = /^[a-f0-9]{24,}$/i;
+const opaqueTokenSegmentPattern = /^[A-Za-z0-9._~-]{32,}$/;
+const safeSlugSegmentPattern = /^[a-z0-9]+(?:-[a-z0-9]+){2,}$/;
+
+const botChallengePattern = /\b(?:verify you(?:'re| are) human|human verification|complete (?:the )?challenge|attention required|just a moment|checking your browser|cloudflare turnstile|are you a robot|i'?m not a robot|unusual traffic|solve (?:the )?(?:captcha|puzzle))\b/i;
+const captchaOrCheckPattern = /\b(?:captcha|security check)\b/i;
+const activeOtpPromptPattern = /\b(?:verification required|two[- ]?step verification|two[- ]?factor (?:verification|challenge|authentication required)|multi[- ]?factor (?:verification|challenge|authentication required)|enter (?:the |your )?(?:verification |security |one[- ]?time |6[- ]?digit |8[- ]?digit )?code|approve (?:this )?sign[- ]?in|confirm your identity|verify (?:your )?(?:identity|code|login|sign[- ]?in))\b/i;
+const otpInputPattern = /\b(?:one[- ]?time (?:code|passcode)|verification code|security code|authenticator code|two[- ]?(?:factor|step)|2fa|mfa|otp|totp|passcode)\b/i;
+const nonOtpInputPattern = /\b(?:zip|postal|postcode|amount|price|qty|quantity|total|coupon|promo|voucher|discount|cvv|cvc|phone|mobile|search|query|order|invoice|tracking)\b/i;
+const verifyPathHintPattern = /\b(?:verify|verification code|one[- ]?time|passcode|two[- ]?(?:factor|step)|2fa|mfa|otp|captcha|security check)\b/i;
+const expiryPattern = /\b(?:session (?:has )?expired|expired session|you (?:have )?(?:been )?(?:signed|logged) out|sign in again|log in again|please sign in|please log in|authentication required|login required|sign[- ]?in required|not signed in|re-?authenticate|access token expired)\b|^(?:signed|logged) out[.!]?$/i;
 const loginControlPattern = /\b(?:log\s*in|sign\s*in|member\s+login)\b/i;
 const signOutControlPattern = /^(?:sign\s*out|log\s*out|log\s*off)\b/i;
 const passwordInputPattern = /\b(?:password|passcode)\b/i;
 const headingOrDialogRoles = new Set(["dialog", "alertdialog", "heading"]);
+const promptRoles = new Set(["dialog", "alertdialog", "alert", "heading"]);
+const nonPromptRoles = new Set(["link", "menuitem", "menuitemcheckbox", "menuitemradio", "tab", "row", "cell", "listitem", "article"]);
 
 const MAX_EVIDENCE = 6;
 const MAX_EVIDENCE_LENGTH = 120;
@@ -66,8 +87,47 @@ function isAuthPath(pathname: string) {
   return authPathPattern.test(pathname);
 }
 
+function hasTokenSegment(pathname: string) {
+  for (const raw of pathname.split("/")) {
+    if (!raw) continue;
+    let segment = raw;
+    try {
+      segment = decodeURIComponent(raw);
+    } catch {
+      return true;
+    }
+    if (jwtSegmentPattern.test(segment) || paramSegmentPattern.test(segment) || hexTokenSegmentPattern.test(segment)) {
+      return true;
+    }
+    if (opaqueTokenSegmentPattern.test(segment) && !safeSlugSegmentPattern.test(segment)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function reusablePath(pathname: string) {
-  return !isAuthPath(pathname) && !/(?:^|\/)(?:log[_-]?out|sign[_-]?out|callback|reset[_-]?password|magic[_-]?link|oauth2)(?:\/|$)/i.test(pathname);
+  if (!pathname.startsWith("/") || pathname.startsWith("//") || /[?#\\]/.test(pathname)) return false;
+  return !isAuthPath(pathname) && !verifyPathPattern.test(pathname) && !transientPathPattern.test(pathname) && !hasTokenSegment(pathname);
+}
+
+export function sanitizeResumeTarget(
+  rawUrl: string,
+  profileOrigin: string,
+  sites?: ReadonlySet<string>,
+): { ok: true; target: string; dropped: boolean } | { ok: false; reason: "path" | "origin" | "userinfo" } {
+  if (!URL.canParse(rawUrl)) return { ok: false, reason: "origin" };
+  const url = new URL(rawUrl);
+  if (url.username || url.password) return { ok: false, reason: "userinfo" };
+  const clean = `${url.origin}${url.pathname}`;
+  if (!allowedUrl(clean, sites)) return { ok: false, reason: "origin" };
+  if (profileOrigin && url.origin !== profileOrigin) return { ok: false, reason: "origin" };
+  if (!reusablePath(url.pathname)) return { ok: false, reason: "path" };
+  return {
+    ok: true,
+    target: profileOrigin ? url.pathname : clean,
+    dropped: Boolean(url.search || url.hash),
+  };
 }
 
 function clip(value: string) {
@@ -87,6 +147,7 @@ export function assessPage(input: SignalInput): Outcome {
   const fromPath = input.requestedPath ? cleanPathname(input.requestedPath) : undefined;
   const redirected = Boolean(fromPath && fromPath !== currentPath);
   const redirectedToAuth = Boolean(redirected && fromPath && !isAuthPath(fromPath) && isAuthPath(currentPath));
+  const isVerifyPath = verifyPathPattern.test(currentPath);
 
   const challengeEvidence: string[] = [];
   const expiryEvidence: string[] = [];
@@ -100,7 +161,12 @@ export function assessPage(input: SignalInput): Outcome {
   if (input.httpStatus === 429) {
     addEvidence(challengeEvidence, "http 429");
   }
-  if (challengePattern.test(title)) {
+  if (
+    botChallengePattern.test(title) ||
+    captchaOrCheckPattern.test(title) ||
+    activeOtpPromptPattern.test(title) ||
+    (isVerifyPath && verifyPathHintPattern.test(title))
+  ) {
     addEvidence(challengeEvidence, `title ${input.title}`);
   }
 
@@ -119,8 +185,27 @@ export function assessPage(input: SignalInput): Outcome {
   }
 
   for (const row of input.rows) {
-    if (challengePattern.test(row.label)) addEvidence(challengeEvidence, row.description);
-    if (expiryPattern.test(row.label)) addEvidence(expiryEvidence, row.description);
+    const inContent = Boolean(row.content) || nonPromptRoles.has(row.role);
+    const isPrompt = row.alert || promptRoles.has(row.role);
+    const isOtpInput = (row.role === "textbox" || row.role === "spinbutton") &&
+      otpInputPattern.test(row.label) && !nonOtpInputPattern.test(row.label);
+    if (isOtpInput) {
+      addEvidence(challengeEvidence, row.description);
+    } else if ((row.role === "checkbox" || row.role === "button") && (botChallengePattern.test(row.label) || /\bcaptcha\b/i.test(row.label))) {
+      addEvidence(challengeEvidence, row.description);
+    } else if (row.alert || !inContent) {
+      if (botChallengePattern.test(row.label)) {
+        addEvidence(challengeEvidence, row.description);
+      } else if ((isPrompt || row.role === "text" || row.role === "paragraph") &&
+        (captchaOrCheckPattern.test(row.label) || activeOtpPromptPattern.test(row.label))) {
+        addEvidence(challengeEvidence, row.description);
+      } else if (isVerifyPath && isPrompt && verifyPathHintPattern.test(row.label)) {
+        addEvidence(challengeEvidence, row.description);
+      }
+    }
+    if ((row.alert || !inContent) && expiryPattern.test(row.label)) {
+      addEvidence(expiryEvidence, row.description);
+    }
     if (row.alert) addEvidence(alertEvidence, row.description);
     if (row.control && ["link", "button", "menuitem"].includes(row.role) && signOutControlPattern.test(row.label)) {
       addEvidence(signedInEvidence, row.description);

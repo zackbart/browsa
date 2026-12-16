@@ -71,11 +71,32 @@ test("multi-step search, long-page find and in-session navigation efficiency", a
   const findBytes = Buffer.byteLength(JSON.stringify(found));
   assert.match(found.view ?? "", /button Approve/);
 
-  const delta = await client.call("run", { session: opened.session, mode: "changes", find: "#1187" });
-  assert.equal(delta.view, "");
-  t.diagnostic("Unchanged targeted polling: " + Buffer.byteLength(JSON.stringify(delta)) + " bytes");
+  const ctrlFound = await client.call("run", { session: opened.session, mode: "controls", find: "#1187" });
+  assert.match(ctrlFound.view ?? "", /button Approve/);
+  const ctrlFindBytes = Buffer.byteLength(JSON.stringify(ctrlFound));
+
+  const ordersFull = await client.call("run", { session: opened.session });
+  const firstApprove = ref(ordersFull.view!, "button Approve");
+  const longDeltaStart = performance.now();
+  const longDelta = await client.call("run", {
+    session: opened.session,
+    revision: ordersFull.revision,
+    mode: "changes",
+    steps: [{ action: "click", ref: firstApprove }],
+  });
+  const longDeltaMs = performance.now() - longDeltaStart;
+  const longDeltaBytes = Buffer.byteLength(JSON.stringify(longDelta));
+  assert.equal(longDelta.mode, "changes");
+  assert.match(longDelta.view ?? "", /cell Approved/);
+
+  await client.call("run", { session: opened.session, mode: "changes", find: "#1187" });
+  const deltaRepeat = await client.call("run", { session: opened.session, mode: "changes", find: "#1187" });
+  assert.equal(deltaRepeat.view, "");
+  t.diagnostic("Unchanged targeted polling: " + Buffer.byteLength(JSON.stringify(deltaRepeat)) + " bytes");
+  t.diagnostic(`Orders long-page 1-row delta: 1 call, ${longDeltaBytes} bytes, ${longDeltaMs.toFixed(1)} ms`);
+  t.diagnostic(`Orders #1187 controls+find: 1 call, ${ctrlFindBytes} bytes`);
   const navStart = performance.now();
-  const search = await client.call("run", { session: opened.session, revision: delta.revision, navigate: "/search" });
+  const search = await client.call("run", { session: opened.session, revision: deltaRepeat.revision, navigate: "/search" });
   const navMs = performance.now() - navStart;
   assert.ok(search.view);
 

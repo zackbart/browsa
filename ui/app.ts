@@ -71,7 +71,8 @@ const App = Html.component({
     const action = (label: string, op: string, primary = false) =>
       h.button.class(primary && "primary").disabled(m.busy).on("click", changed({ action: op, name })).children(label);
     const create = m.panel === "create";
-    const site = (url: string) => url === "https://workspace.browsa.invalid" ? "Local demo" : new URL(url).host;
+    const start = m.panel === "start";
+    const site = (url: string) => !url ? "Any HTTPS" : url === "https://workspace.browsa.invalid" ? "Local demo" : new URL(url).host;
     const statuses: Record<string, string> = { idle: "Idle", starting: "Starting", agent: "Active", human: "You", closing: "Closing" };
     return h.main.class(active && "wide").children(
       h.header.children(
@@ -91,11 +92,13 @@ const App = Html.component({
               h.button.on("click",panel("access")).children("Access"),
               active && action("End session","stop"),
               active && (human ? action("Hand back","return",true) : action("Take control","take",true)),
-              !active && item.state === "idle" && action("Open browser","start",true)),
+              !active && item.state === "idle" && (item.origin
+                ? action("Open browser","start",true)
+                : h.button.class("primary").disabled(m.busy).on("click",panel("start")).children("Open browser"))),
             active && item.notice && h.p.attr("role","status").children(item.notice),
             active && item.blocked
-              ? human ? h.button.on("click",changed({ action: "home", name, control: item.control })).disabled(m.busy).children("Return home")
-                : h.p("Page unavailable. Take control to return home.")
+              ? human && item.origin ? h.button.on("click",changed({ action: "home", name, control: item.control })).disabled(m.busy).children("Return home")
+                : h.p(item.origin ? "Page unavailable. Take control to return home." : "Page unavailable.")
               : active && h.img.key(item.session).attrs({ id: "screen", alt: "Live browser tab",
                 tabindex: human ? "0" : "-1", "data-profile": name, "data-session": item.session, "data-control": item.control }),
             active && human && h.p("Click the tab to type. Esc leaves." + (item.owner ? "" : " Any granted agent can claim this tab after handback.")),
@@ -104,29 +107,38 @@ const App = Html.component({
       })),
       p && m.panel === "access" && h.dialog.modal(true).attr("aria-label","Profile access").on("cancel",panel("")).children(
         h.h2("Access to " + name),
-        h.p([site(p.origin), ...p.trusted.map(site)].join(", ")),
+        h.p(p.origin ? [site(p.origin), ...p.trusted.map(site)].join(", ") : "Any public HTTPS site"),
         !p.grants.length && h.p("No agents have access."),
         p.grants.map(id => h.div.key(id).class("grant").children(h.span(id),
           h.button.attr("aria-label","Revoke " + id).on("click",panel(id)).children("Revoke"))),
         h.div.class("buttons").children(h.button.on("click",panel("")).children("Done"),
           h.button.class("primary").on("click",panel("grant")).children("Grant access"))),
-      m.panel !== "" && m.panel !== "access" && h.dialog.modal(true).attr("aria-label",create ? "New profile" : "Profile access")
+      m.panel !== "" && m.panel !== "access" && h.dialog.modal(true).attr("aria-label",create ? "New profile" : start ? "Open browser" : "Profile access")
         .on("cancel",panel("")).children(
-          h.form.on("submit", ({ entries }) => changed(create
-            ? { action: "create", ...Object.fromEntries(entries), trusted: String(Object.fromEntries(entries).trusted ?? "").trim().split(/[,\s]+/).filter(Boolean) }
-            : m.panel === "grant" ? { action: "grant", name, ...Object.fromEntries(entries) }
-            : { action: "revoke", name, identity: m.panel })).children(
-            h.h2(create ? "New profile" : m.panel === "grant" ? "Grant MCP access" : "Revoke access?"),
+          h.form.on("submit", ({ entries }) => {
+            const fields = Object.fromEntries(entries);
+            const origin = String(fields.origin ?? "").trim();
+            const trusted = String(fields.trusted ?? "").trim().split(/[,\s]+/).filter(Boolean);
+            const url = String(fields.url ?? "").trim();
+            return changed(create
+              ? { action: "create", name: fields.name, ...(origin ? { origin } : {}), ...(trusted.length ? { trusted } : {}) }
+              : start ? { action: "start", name, url }
+              : m.panel === "grant" ? { action: "grant", name, ...fields }
+              : { action: "revoke", name, identity: m.panel });
+          }).children(
+            h.h2(create ? "New profile" : start ? "Open " + name : m.panel === "grant" ? "Grant MCP access" : "Revoke access?"),
             create && h.label.children("Profile name",h.input.attrs({ name:"name",required:"",pattern:"[a-z][a-z0-9\\-]{0,47}",placeholder:"research" })),
-            create && h.label.children("Website origin",h.input.attrs({ name:"origin",required:"",type:"url",placeholder:"https://example.com" })),
+            create && h.label.children("Website origin (optional)",h.input.attrs({ name:"origin",type:"url",placeholder:"https://example.com" })),
             create && h.label.children("Also trust (optional)", h.input.attrs({name:"trusted",placeholder:"https://login.example.com"})),
+            start && h.label.children("Website URL",h.input.attrs({ name:"url",type:"url",required:"",placeholder:"https://example.com" })),
             m.panel === "grant" && h.label.children("Cloudflare email or service token client ID",h.input.attrs({name:"identity",required:"",placeholder:m.data.owner})),
-            !create && m.panel !== "grant" && h.p("This ends any session held by " + m.panel + " on " + name + "."),
-            h.p.class("muted").children(create ? "Use HTTPS origins without paths. Separate additional sites with commas. Agents can read and act on every trusted site." :
+            !create && !start && m.panel !== "grant" && h.p("This ends any session held by " + m.panel + " on " + name + "."),
+            h.p.class("muted").children(create ? "Leave origin blank for any public HTTPS site, or enter HTTPS origins without paths to restrict this profile." :
+              start ? "Enter a public HTTPS URL to start this unrestricted profile." :
               m.panel === "grant" ? "Use the client ID only. Cloudflare Access must also admit this identity." : ""),
             m.error && h.p.class("error").attr("role","alert").children(m.error),
             h.div.class("buttons").children(h.button.attr("type","button").on("click",panel("")).children("Cancel"),
-              h.button.class("primary").disabled(m.busy).attr("type","submit").children(create ? "Create profile" : m.panel === "grant" ? "Grant access" : "Revoke")),
+              h.button.class("primary").disabled(m.busy).attr("type","submit").children(create ? "Create profile" : start ? "Open browser" : m.panel === "grant" ? "Grant access" : "Revoke")),
           )),
     );
   },

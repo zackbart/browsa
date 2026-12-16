@@ -1,54 +1,52 @@
 # Browsa
 
-Dedicated browsers for agents over MCP. Source of truth for development. Local checks only. Skip CI, releases and tags.
+Dedicated persistent browsers for agents over MCP: Aside's ordinary agent workflow on a server. Source of truth for development. Local checks only. Skip CI, releases and tags.
 
 ## Drive the browser
 
-**The browser is the source of truth.** Agents should complete tasks unattended in a persistent profile. Use browser input to focus fields, type, select, press keys and click visible controls. Follow the site's validation, redirects, popups and downloads. This includes Deadbolt sign-in, renewal and one-time codes.
+**The browser is the source of truth.** Run one persistent headed [Helium](https://github.com/imputnet/helium-linux) profile per account/workspace through [OpenCode Browse](https://github.com/anomalyco/browse), with optional origin limits. Agents own tabs across calls, read compact snapshots with refs, drive real inputs (`click`, `fill`, `type`, `select`, `press`, `scroll`, `upload`), observe outcomes, and close/resume profiles.
 
-Use page JavaScript for observation only. Never substitute DOM value assignments, scripted clicks, synthetic events, direct form POSTs or API calls for browser actions. These can skip site behavior. If a control is missing, add browser support or report the blocker. Pause for required human verification.
-
-Optimize observations, stable refs, batching, waits and session reuse. Verify the result in the browser. A dispatched event or disabled button alone cannot prove success. After an uncertain write, observe before acting again. Never replay it automatically.
+Use page JavaScript for observation only — never DOM value assignment, scripted clicks, synthetic events, or direct POSTs/APIs. Pause for human verification via dashboard takeover. After an uncertain write, observe before acting; never replay automatically.
 
 ## Progress
 
-- [ ] **Next** — replace direct POST and scripted login in [signin.ts](src/signin.ts) and direct download fetch in [browse.ts](src/browse.ts). Keep credentials out of MCP. Existing synthetic tests cover the old paths.
-- [ ] **Next proof** — verify account-only UI after an authorized browser login, then restart and verify it without another login. Test session-only cookies. Helium retained them with session restore enabled and dropped them by default in an isolated test.
-- [x] One Linux x86-64 container runs up to nine sandboxed, headed [Helium](https://github.com/imputnet/helium-linux) profiles on a virtual display with [OpenCode Browse](https://github.com/anomalyco/browse). Playwright Chromium runs fixtures and the playground.
-- [x] Cloudflare Access, per-call grants, reconnect, verified paths and takeover. Live OAuth revocation untested. Connecta passed locally and is on hold.
-- [x] Public tests passed for TodoMVC add and reopen, Selenium forms, tabs, popups and small files. Track assisted, blocked and uncertain runs separately.
+- [x] Persistent headed Helium via Browse/MCP: unrestricted HTTPS & restricted profiles, agent tabs, real inputs (`select` by label/value), stale-ref guards, takeover/revocation aborts, and grant revocation across MCP and `/files/*`.
+- [x] Scoped Deadbolt `secret` fill on top-level refs: host resolves `agents` items only, checks grant/origin/fields/effective form actions (`<base href>`, `formaction`)/top-level frames, redacts recent secrets, pauses secret frames, and reconnects `--watch` across restarts.
+- [x] Durability verified on fresh sandboxed image: restarts keep cookies/sanitized paths; SIGKILL recovers cleanly without stale locks or replay; 12 open/close cycles leak no processes/slots/`/tmp`; v1/v2 SQLite upgrades cleanly.
+- [x] Exclusive leases across shared identities (`open(resume:true, session)` live reattach), safe `profiles` metadata, unrestricted dashboard start URL, and 30m challenge/handback hold without polling.
+- [x] Disk file transfer (`scripts/file.ts` over `/files/{upload,download}`, staged `file` UUID uploads, metadata-only `download:{ref}`) keeping 1 MiB <1 KB/call, cross-profile isolation, plus no-snapshot `tab:"list"` and `download` list/read.
+- [x] Compact `changes` deltas (>10k-char pages, stable refs/truncation honesty), group-matched `controls`+`find`, explicit validation errors, `refused` vs `uncertain` writes, and safe tab titles/popup notices.
+- [x] Live compose deploy: volume migrated, persistent unrestricted profiles/owner grants, systemd user `--watch` worker (restart/reconnect verified), and CF Access dashboard/MCP gating + OAuth discovery.
+- [ ] **Next proof** — verify live CF Access OAuth revocation with an isolated disposable OAuth client (distinct from app grants).
+
+## Limitations
+
+- Single Linux x86-64 container hosts ≤9 concurrent Helium relays sharing one OS user and Xvfb display.
+- Synthetic tests mock `deadbolt`; isolated live vault fill/restart passed; live CF Access OAuth revocation (distinct from app grants) awaits a disposable OAuth client.
+- Unflushed in-memory cookies/`localStorage` at `SIGKILL` may not survive (normal restarts keep them; SIGKILL recovers cleanly).
+- `scripts/file.ts` needs the owner's Access identity: Service Token MCP uses `CF_ACCESS_CLIENT_ID`/`SECRET`; user OAuth needs `CF_ACCESS_JWT` (`cloudflared access token`) or MCP base64 (≤2 MiB).
+- Ephemeral secret redaction is bounded (current page or 60s); frame pauses inspect visible populated secret inputs.
+- Native `alert`/`confirm`/`prompt` dialogs and transfers >2 MiB are unsupported. Shared grants share site storage.
 
 ## Use it
 
-Use **+** in the Effect UI dashboard to add an HTTPS site and supporting origins. Expand a row for access. After handback, any granted identity can claim a human-started tab. Takeover preserves the agent owner.
+Use **+** in the dashboard to create a profile (blank origin for any public HTTPS site, or HTTPS origins to restrict), start profiles (explicit HTTPS URL if unrestricted), manage grants, and take over or hand back tabs.
 
 | MCP tool | Behavior |
 | --- | --- |
-| `profiles` | List granted profiles. |
-| `open` | Choose a profile and optional path, mode, find and expect. Resume without a path to reattach or relaunch at the last verified primary path for this grant or home. |
-| `run` | Observe or use the latest revision to navigate a primary-site path, go back, manage tabs, download or batch up to eight actions. Use waitFor and expect to verify results. |
-| `close` | End the session and keep site data. |
+| `profiles` | Granted profiles with `sites`, `state`, `resumable`, and busy `guidance` (no sessions, users, or live URLs). |
+| `open` | Start with `url`/`path`, `resume: true` alone (relaunch idle at last verified sanitized path or claim handback), or `resume: true` + `session` (reattach active lease). |
+| `run` | Observe or use latest `revision` to navigate (`path`, `https://`, `back`), manage Helium `tab`s, transfer files, run `secret` fill, or batch ≤8 actions (`click`, `fill`, `type`, `select`, `press`, `scroll`, `upload`). |
+| `close` | Release the browser while keeping profile data and session cookies. |
 
-Helium `tab` accepts `list`, an ID, `{open: path}` or `close`. Trusted popups appear in the list. Switching clears refs. Upload a basename and base64 data to a ref. Downloads require a primary-site path on that origin without redirects. Limit 32 KiB per file. No native dialogs.
+`select` matches label or value. `tab`: `"list"` (no snapshot), ID, `{ open }`, or `"close"`. `download`: `"list"`, `{ ref }` (metadata only), or `{ name, offset? }` (256 KiB base64 chunk, no snapshot). Disk transfers: `BROWSA_MCP_URL=... node scripts/file.ts upload <session> <file>` then `upload: { ref, file }`, or `download <session> <name> <dest>` after `download: { ref }`. `find` group-matches rows including in `controls` mode; `changes` diffs full pages; `waitFor`/`expect` check full snapshots. `refused`/`uncertain` separate pre-input refusal from uncertain writes; `diagnose: true` returns proxy failure counts.
 
-Navigate home to recover blocked tabs. `diagnose` counts proxy failures without hostnames. Views omit queries and fragments. Outcomes use the snapshot before filtering or paging. Sign-in requires a sign-out control. Truncation blocks proof of sign-in or absence. Use `find` to target rows. Changes mode retains unchanged refs for the same complete filter. Other views replace refs. Page with nextOffset as offset. Limits are 300 characters per label and 3,200 per page.
+## Secret fill
 
-## Current sign-in prototype
-
-Host worker `node scripts/deadbolt.ts /private/rules.json --watch` survives container restarts. Restart it after replacement. Each private JSON array entry binds identity, profile, exact HTTPS url without query or fragment, item (agents vault ID), landing (another same-origin path) and flow. The legacy flows are `form` (same-page POST) and `dialog` (scripted in a separate tab).
-
-On a signed-out form, call run with session, revision and signIn once. Check login.stage and login.reason. Renewal requires renew in both rule and resume request without expect. For one TOTP, set otpPath to the exact same-origin path of a second dialog form with one-time-code autocomplete.
-
-The host pipes credentials without mounting the vault. Removing rules stops future fills only. Grants share cookies and cover all profile origins. Profiles share an OS user and display. HTTPS tunnels require approved public IPv4 hosts.
+Run `node scripts/deadbolt.ts /private/rules.json --watch` on the host. Private JSON rules bind `identity`, `profile`, `item` (`agents` short ID), `origins`, and optional `fields` (`username`, `password`, `otp`). Call `run` with `session`, `revision`, and `secret: { ref, item, field }` one field at a time.
 
 ## Run
 
-Use Linux, Node 24.12+, pinned pnpm, Xvfb, xauth and Chromium dependencies. Run `pnpm install --frozen-lockfile`, `pnpm exec playwright-core install --no-shell chromium` and `pnpm run check` as a non-root user. Public tests use disposable profiles with `docker compose run --rm --no-deps -v "$PWD/test:/app/test:ro" browsa xvfb-run -a node --test test/helium.ts`.
+Linux, Node 24.12+, pinned pnpm, Xvfb, xauth, Chromium deps. Run `pnpm install --frozen-lockfile`, `pnpm exec playwright-core install --no-shell chromium`, and `pnpm run check`. Sandboxed Helium checks: `docker compose run --rm --no-deps -v "$PWD/test:/app/test:ro" -v "$PWD/scripts:/app/scripts:ro" browsa xvfb-run -a node --test --test-concurrency=1 test/helium.ts test/helium-workflow.ts`.
 
-Create separate Access apps for dashboard and MCP ([managed OAuth](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/managed-oauth/)). Set BROWSA_ACCESS JSON with team (*.cloudflareaccess.com), owner (email) and dashboard/mcp (host and audience). Run `docker compose up -d --build`. Route dashboard to 7318 and MCP to 7317 preserving Host. Ports default to loopback. Clients use /mcp. Browsa verifies both assertions. Grant an email or service token client ID with an Access policy. Idle limits are 10 minutes for agents and 30 for humans.
-
-## Compatibility and performance
-
-Regal listings worked. A listener canceled the synthetic submit and the button became disabled. Over 22 seconds we saw Cloudflare traffic and no Regal login request among the observed fetch, XHR and document requests. Cause unknown. Account unverified. No standing rule.
-
-Fixture benchmark (`pnpm run bench`) measured 51 ms p95 reconnect. Searching 200 rows took one call (291 bytes), paging six (21,411 bytes), unchanged polling 114 bytes.
+Configure Cloudflare Access apps for dashboard (7318) and MCP (7317) via `BROWSA_ACCESS` JSON (`team`, `owner`, `dashboard`, `mcp`). Clients use `/mcp` and `/files/{upload,download}`. Idle limits: 10m agent, 30m human/challenge/handback.

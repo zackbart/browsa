@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ariaTree } from "../src/aria.ts";
-import { reusablePath } from "../src/state.ts";
+import { reusablePath, sanitizeResumeTarget } from "../src/state.ts";
 import { View, type Node } from "../src/view.ts";
 
 function longRows(count: number): Node[] {
@@ -199,4 +199,172 @@ test("verification rejects incomplete, unrelated and contradictory evidence", ()
   const hidden = [{ role: "paragraph", text: "x".repeat(400) + " failed" }];
   assert.equal(check(hidden, { expect: { absent: "failed" } })?.verified, false);
   assert.equal(check(hidden, { expect: { text: "failed" } })?.verified, true);
+});
+
+test("incidental 2FA headings and inbox mentions do not fail text/path checks while real OTP/CAPTCHA still fail", () => {
+  const settingsTree: Node[] = [
+    { role: "navigation", children: [{ role: "link", name: "Security & 2FA", ref: "a1" }] },
+    {
+      role: "main",
+      children: [
+        { role: "heading", name: "Security & 2FA" },
+        { role: "text", text: "Manage two-factor authentication and MFA recovery keys." },
+        { role: "button", name: "Sign out", ref: "a2" },
+      ],
+    },
+  ];
+  const settings = new View().render(settingsTree, 1, "full", 0, undefined, {
+    url: "https://example.test/settings",
+    title: "Security & 2FA",
+  }, { expect: { path: "/settings", text: "Security & 2FA" } });
+  assert.equal(settings.outcome?.state, "signed_in");
+  assert.equal(settings.outcome?.verified, true);
+
+  const inboxTree: Node[] = [
+    {
+      role: "main",
+      children: [
+        { role: "heading", name: "Inbox" },
+        {
+          role: "table",
+          children: [
+            {
+              role: "row",
+              children: [
+                { role: "cell", name: "Your verification code is 482913" },
+                { role: "cell", name: "You were signed out on iPhone" },
+              ],
+            },
+          ],
+        },
+        {
+          role: "article",
+          children: [
+            { role: "heading", name: "Security notice" },
+            { role: "text", text: "Session expired on an old browser. Use your verification code." },
+          ],
+        },
+      ],
+    },
+  ];
+  const inboxText = new View().render(inboxTree, 1, "full", 0, undefined, {
+    url: "https://example.test/inbox",
+    title: "Inbox",
+  }, { expect: { path: "/inbox", text: "verification code" } });
+  assert.equal(inboxText.outcome?.state, "uncertain");
+  assert.equal(inboxText.outcome?.verified, true);
+
+  const inboxSignedIn = new View().render(inboxTree, 1, "full", 0, undefined, {
+    url: "https://example.test/inbox",
+    title: "Inbox",
+  }, { expect: { signedIn: true, path: "/inbox" } });
+  assert.equal(inboxSignedIn.outcome?.state, "uncertain");
+  assert.equal(inboxSignedIn.outcome?.verified, false);
+
+  const realOtp = new View().render([
+    { role: "heading", name: "Enter verification code" },
+    { role: "textbox", name: "Verification code", ref: "a1" },
+  ], 1, "full", 0, undefined, {
+    url: "https://example.test/verify",
+    title: "Verify",
+  }, { expect: { path: "/verify", text: "Verification code" } });
+  assert.equal(realOtp.outcome?.state, "challenge");
+  assert.equal(realOtp.outcome?.verified, false);
+
+  const realCaptcha = new View().render([
+    { role: "checkbox", name: "I'm not a robot", ref: "a1" },
+  ], 1, "full", 0, undefined, {
+    url: "https://example.test/account",
+    title: "Account",
+  }, { expect: { path: "/account" } });
+  assert.equal(realCaptcha.outcome?.state, "challenge");
+  assert.equal(realCaptcha.outcome?.verified, false);
+});
+
+test("sanitizeResumeTarget keeps safe origin/path, flags dropped query/hash, and rejects tokens/transient paths", () => {
+  const restrictedSites = new Set(["https://app.example.test"]);
+  assert.deepEqual(
+    sanitizeResumeTarget("https://app.example.test/account?tab=billing&token=abc#top", "https://app.example.test", restrictedSites),
+    { ok: true, target: "/account", dropped: true },
+  );
+  assert.deepEqual(
+    sanitizeResumeTarget("https://app.example.test/account", "https://app.example.test", restrictedSites),
+    { ok: true, target: "/account", dropped: false },
+  );
+  assert.deepEqual(
+    sanitizeResumeTarget("https://app.example.test/dashboard?view=compact", "", undefined),
+    { ok: true, target: "https://app.example.test/dashboard", dropped: true },
+  );
+  assert.deepEqual(
+    sanitizeResumeTarget("https://user:pass@app.example.test/account", "", undefined),
+    { ok: false, reason: "userinfo" },
+  );
+  for (const unsafe of [
+    "/oauth/callback",
+    "/verify/step2",
+    "/magic-link/accept",
+    "/items/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0",
+    "/r/9f8e7d6c5b4a32109f8e7d6c5b4a",
+    "/share/AbCdEf1234567890GhIjKlMnOpQrStUvWx",
+    "/token/abc",
+  ]) {
+    assert.equal(reusablePath(unsafe), false, unsafe);
+    assert.deepEqual(
+      sanitizeResumeTarget("https://app.example.test" + unsafe, "", undefined),
+      { ok: false, reason: "path" },
+    );
+  }
+  assert.equal(reusablePath("/workspaces/550e8400-e29b-41d4-a716-446655440000"), true);
+});
+
+test("long-page changes produce compact deltas with stable refs, truncation honesty, and group-matched controls+find", () => {
+  const makeTable = (changedIndex?: number): Node[] => [
+    {
+      role: "main",
+      children: [
+        {
+          role: "table",
+          children: Array.from({ length: 220 }, (_, i) => {
+            const id = 1001 + i;
+            const status = i === changedIndex ? "Approved" : i % 10 === 6 ? "Overdue" : "Open";
+            return {
+              role: "row",
+              children: [
+                { role: "cell", name: `#${id}`, ref: `c${id}a` },
+                { role: "cell", name: `Customer ${i + 1} details padding`, ref: `c${id}b` },
+                { role: "cell", name: status, ref: `c${id}c` },
+                { role: "button", name: "Approve", ref: `b${id}` },
+                { role: "link", name: "Details", ref: `l${id}` },
+              ],
+            };
+          }),
+        },
+      ],
+    },
+  ];
+  const meta = { url: "https://example.test/orders", title: "Orders" };
+  const view = new View();
+  const initial = view.render(makeTable(), 1, "full", 0, undefined, meta);
+  assert.ok(initial.nextOffset && initial.total && initial.total > 1000);
+  const firstApproveRef = initial.view.split("\n").find(line => line.includes("button Approve"))?.match(/^\d+\.\d+/)?.[0];
+  assert.ok(firstApproveRef);
+
+  const delta = view.render(makeTable(186), 2, "changes", 0, undefined, meta);
+  assert.equal(delta.mode, "changes");
+  assert.equal(delta.nextOffset, undefined);
+  assert.match(delta.view, /cell Approved/);
+  assert.ok(delta.view.length < 120);
+  assert.equal(view.refs.get(firstApproveRef), "b1001");
+
+  const truncatedDelta = view.render(makeTable(186), 3, "changes", 0, undefined, meta, { truncated: true });
+  assert.equal(truncatedDelta.mode, "changes");
+  assert.equal(truncatedDelta.outcome?.state, "uncertain");
+  assert.ok(truncatedDelta.outcome?.evidence?.includes("snapshot truncated"));
+
+  const controlsFound = new View().render(makeTable(), 4, "controls", 0, "#1187", meta);
+  assert.equal(controlsFound.mode, "controls");
+  assert.match(controlsFound.view, /button Approve/);
+  assert.match(controlsFound.view, /link Details/);
+  assert.doesNotMatch(controlsFound.view, /cell #1187/);
+  assert.equal(controlsFound.total, 2);
 });
