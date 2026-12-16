@@ -15,7 +15,17 @@ COPY scripts scripts
 COPY ui ui
 RUN pnpm run ui && pnpm prune --prod --ignore-scripts
 
-FROM base
+FROM base AS slim
+RUN apt-mark auto '.*' > /dev/null \
+ && apt-mark manual ca-certificates 'fonts-*' libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 libdbus-1-3 \
+  libdrm2 libgbm1 libglib2.0-0t64 libgtk-3-0t64 libnspr4 libnss3 libpango-1.0-0 libudev1 libx11-6 libxcb1 libxcomposite1 libxcursor1 libxdamage1 \
+  libxext6 libxfixes3 libxkbcommon0 libxrandr2 nodejs tzdata xauth 'xfonts-*' xvfb \
+ && apt-get autoremove --purge -y -o APT::AutoRemove::RecommendsImportant=false -o APT::AutoRemove::SuggestsImportant=false \
+ && rm -rf /ms-playwright /usr/include/node /var/cache/apt/*.bin /usr/share/doc /usr/share/man
+
+FROM scratch
+COPY --from=slim / /
+WORKDIR /app
 RUN mkdir /data && chown pwuser:pwuser /data
 COPY --from=browser /opt/helium /opt/helium
 COPY --from=browser /opt/browse-extension /opt/browse-extension
@@ -25,6 +35,6 @@ COPY --from=build /app/dist dist
 COPY package.json .
 COPY src src
 COPY scripts/start.sh ./start.sh
-ENV BROWSA_DATA=/data BROWSA_CONTAINER=1 BROWSA_ENGINE=helium
+ENV LANG=C.UTF-8 LC_ALL=C.UTF-8 BROWSA_DATA=/data BROWSA_CONTAINER=1 BROWSA_ENGINE=helium
 USER pwuser
 CMD ["sh", "start.sh"]

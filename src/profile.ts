@@ -223,6 +223,7 @@ export class Profile {
     try {
       context = await chromium.launchPersistentContext(this.directory, {
         headless: false, chromiumSandbox: true,
+        ...(process.env.BROWSA_ENGINE === "helium" ? { executablePath: "/opt/helium/helium" } : {}),
         handleSIGINT: false, handleSIGTERM: false,
         serviceWorkers: "block", acceptDownloads: true, viewport: { width: 1280, height: 720 },
         ...(proxy ? { proxy: { server: proxy.url, bypass: "<-loopback>" } } : {}),

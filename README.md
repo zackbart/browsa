@@ -20,8 +20,9 @@ Use page JavaScript for observation only — never DOM value assignment, scripte
 - [x] Conservative sign-in verdicts (local): weak or conflicting evidence is `uncertain`.
 - [x] `screenshot`, `dialog` and document status (local): re-read after tab switches and late navigation. HTTP ≥400 never verifies `expect`.
 - [x] Blind trials (earlier candidate): 12/12 twice, no duplicate writes.
-- [x] Live read-only on `2391bb3`: 3/3 SaaS checks, one login each. Both SSO popups returned but needed another observation; one page was falsely empty twice. Fixed (offline proof). Live Google: earlier candidate.
-- [x] Native T3 agent on `2391bb3` via temporary stdio bridge, offline: popup login, board lookup, chart; 10 tools, no retries.
+- [x] Live read-only on `2391bb3`: 3/3 SaaS checks, one login each. SSO popups needed a re-read; one page was falsely empty twice. Fixed (offline proof). Live Google: earlier candidate.
+- [x] Native T3 agent on `2391bb3` via stdio bridge, offline: popup login, board lookup, chart; 10 tools, no retries.
+- [x] Slim image (local): 3.2 → 1.3 GB; `playground` also runs Helium.
 - [ ] **Next proof**: the two fixes on real sites.
 - [ ] Live CF Access OAuth sign-in and revocation, disposable client.
 
@@ -30,12 +31,12 @@ No automatic rollout.
 ## Limitations
 
 - Readiness and sign-in verdicts are heuristics. Empty states can be wrong even after 5s; late data without a loading signal is undetectable. Slow openers can be stale.
-- One Linux x86-64 container, ≤9 Helium relays sharing one OS user and Xvfb display.
-- First in-tab navigation after launch can take ~11s.
+- One Linux x86-64 container; ≤9 relays share one OS user and Xvfb display.
+- First in-tab navigation after launch: ~11s.
 - Cookies/`localStorage` unflushed at SIGKILL may be lost.
 - `scripts/file.ts` needs the owner's Access identity: `CF_ACCESS_CLIENT_ID`/`SECRET` or `CF_ACCESS_JWT`. Transfers ≤2 MiB.
-- Redaction covers the current page or 60s. Screenshots check known secrets for 10m, but not text in images, canvas or closed shadow roots.
-- Dialogs: `prompt()` can only be dismissed. Browse always accepts `beforeunload`. The dashboard cannot show or answer dialogs; hand back to the agent.
+- Redaction covers the current page or 60s. Screenshots check known secrets for 10m, not text in images, canvas or closed shadow roots.
+- Dialogs: `prompt()` can only be dismissed. Browse accepts `beforeunload`. The dashboard cannot show or answer dialogs; hand back to the agent.
 
 ## Use it
 
@@ -52,7 +53,7 @@ In the dashboard, **+** creates a profile (blank origin for any public HTTPS sit
 
 `screenshot: true` returns the viewport as a JPEG MCP image (≤1 MiB, never stored) and keeps refs. Refused, before and after capture, if any frame shows a filled password/code field, a disclosed code or a recent secret, or if the page, tab or control changed.
 
-A native dialog pauses the page and returns `dialog: { type, message }`. Answer once with `dialog: "accept"` or `"dismiss"` and that `revision`. Never repeat the triggering action. Answer later dialogs separately.
+A native dialog pauses the page and returns `dialog: { type, message }`. Answer once with `dialog: "accept"` or `"dismiss"` and that `revision`. Never repeat the triggering action. Answer later ones separately.
 
 ## Secret fill
 
