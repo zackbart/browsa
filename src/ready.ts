@@ -1,9 +1,47 @@
 import type { Node } from "./view.ts";
 
-export type Loading = { reason: string; placeholder: boolean; text?: string };
+type Loading = { reason: string; placeholder: boolean; text?: string };
 
-export function pageLoading(): Loading | undefined {
+export type Readiness = Loading | { challenge: "Turnstile" | "reCAPTCHA" | "hCaptcha" } | undefined;
+
+export function pageReadiness(afterInput: boolean): Readiness {
   const visible = (element: Element | null) => Boolean(element?.checkVisibility({ opacityProperty: true, visibilityProperty: true }));
+  const widget = (element: Element) => {
+    if (!visible(element) || element.closest('.grecaptcha-badge, [aria-hidden="true"]')) return false;
+    const rect = element.getBoundingClientRect();
+    return rect.width >= 32 && rect.height >= 32 && rect.right > 0 && rect.bottom > 0 && rect.left < innerWidth;
+  };
+  for (const frame of document.querySelectorAll("iframe")) {
+    if (!widget(frame)) continue;
+    if (frame.matches('[id^="cf-chl-widget-"], [id^="cf-turnstile-"]')) return { challenge: "Turnstile" };
+    const url = URL.parse(frame.src);
+    if (!url) continue;
+    const { hostname, pathname, searchParams } = url;
+    if (hostname === "challenges.cloudflare.com" && pathname.startsWith("/cdn-cgi/challenge-platform/") &&
+      pathname.split("/").includes("turnstile")) return { challenge: "Turnstile" };
+    if (["www.google.com", "www.recaptcha.net", "recaptcha.net"].includes(hostname) &&
+      /^\/recaptcha\/(?:api2|enterprise)\/(?:anchor|bframe)$/.test(pathname) &&
+      !(pathname.endsWith("/anchor") && searchParams.get("size") === "invisible")) return { challenge: "reCAPTCHA" };
+    if ((hostname === "hcaptcha.com" || hostname.endsWith(".hcaptcha.com")) && pathname.includes("/hcaptcha.html") &&
+      (url.hash.includes("frame=challenge") || !url.hash.includes("size=invisible"))) return { challenge: "hCaptcha" };
+  }
+  const turnstile = '#turnstile_widget, .cf-turnstile, input[name="cf-turnstile-response"], iframe[id^="cf-chl-widget-"], iframe[id^="cf-turnstile-"]';
+  for (const host of document.querySelectorAll(turnstile)) {
+    const container = host instanceof HTMLInputElement ? host.parentElement : host;
+    if (!container) continue;
+    if (container.querySelector('input[name="cf-turnstile-response"][value]:not([value=""])')) continue;
+    const standalone = container === host || container.matches("div") && container.childElementCount === 1;
+    if (standalone && !container.querySelector("iframe") && widget(container)) {
+      return { challenge: "Turnstile" };
+    }
+    if (!afterInput) continue;
+    const form = host.closest("form") ?? document;
+    if ([...form.querySelectorAll('input[type="password"]')].some(visible) &&
+      [...form.querySelectorAll('button:disabled, button[aria-disabled=true], input[type=submit]:disabled')].some(button =>
+        visible(button) && (button.matches('[type=submit], [aria-busy=true]') || /^(log|sign)\s*in$/i.test(button.textContent?.trim() ?? "")))) {
+      return { challenge: "Turnstile" };
+    }
+  }
   const media = "img, svg, canvas, video, iframe, input, select, textarea, button, a";
   const blank = (element: Element) => !(element as HTMLElement).innerText.trim() && !element.querySelector(media);
 

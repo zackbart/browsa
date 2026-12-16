@@ -199,3 +199,19 @@ test("screenshots, native dialogs and document status through Helium MCP", async
     assert.deepEqual((await pending).map(item => item.type), ["text"]);
   });
 });
+
+test("Helium MCP reports an embedded Turnstile challenge on a busy login", async t => {
+  const { call, run, click } = await heliumSite(t, ["app.test"], {
+    "app.test/login": `<title>Login</title><label>Password<input type="password"></label>
+      <div hidden id="turnstile_widget" style="height:65px"></div>
+      <button onclick="this.disabled=true;this.setAttribute('aria-busy','true');document.getElementById('turnstile_widget').hidden=false">Log In</button>`,
+  });
+  const login = await call("open", { profile: "work", url: "https://app.test/login" });
+  assert.equal(login.outcome?.state, "signed_out");
+  const blocked = await run(login, { steps: [click(login, "Log In")], waitFor: { text: "Account" }, expect: { signedIn: true } }, true);
+  assert.match(blocked.error ?? "", /Skipped waitFor/);
+  assert.equal(blocked.outcome?.state, "challenge");
+  assert.equal(blocked.outcome?.verified, false);
+  assert.match(blocked.notice ?? "", /browsa\.triiq\.xyz/);
+  assert.ok(blocked.outcome?.evidence?.includes("Turnstile"));
+});

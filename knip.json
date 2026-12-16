@@ -7,6 +7,7 @@
     "test/helium.ts",
     "test/helium-page.ts",
     "test/helium-popup.ts",
+    "test/helium-storage.ts",
     "test/helium-workflow.ts",
     "ui/app.ts"
   ],

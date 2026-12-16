@@ -11,7 +11,7 @@ import {
   type DownloadChunk, type DownloadEntry,
 } from "./files.ts";
 import { allowedUrl, resolveTargetUrl } from "./network.ts";
-import { blankTree, type Loading, pageLoading } from "./ready.ts";
+import { blankTree, type Readiness, pageReadiness } from "./ready.ts";
 import type { NativeDialog } from "./relay.ts";
 import { type FrameScan, MAX_SCREENSHOT_BYTES, Picture, refuseSensitive, scanFrame, ScreenshotRefused } from "./screenshot.ts";
 import { hasVisibleSecretInput, inspectSecretField, performSecretFill, secretInput, SecretRedactor, type SecretCheck } from "./secret.ts";
@@ -267,9 +267,10 @@ export class Tab {
     this.#settledEmpty = undefined;
   }
 
-  async #loading(signal?: AbortSignal): Promise<Loading | undefined> {
+  async #readiness(signal?: AbortSignal, afterInput = this.#clickedFrom !== undefined || this.#inChallenge): Promise<Readiness> {
+    if (!this.trusted || this.page instanceof BrowsePage && this.page.paused) return;
     try {
-      return await (this.page instanceof BrowsePage ? this.page.loading(signal) : this.page.evaluate(pageLoading));
+      return await (this.page instanceof BrowsePage ? this.page.readiness(afterInput, signal) : this.page.evaluate(pageReadiness, afterInput));
     } catch {
       signal?.throwIfAborted();
       return;
@@ -292,10 +293,14 @@ export class Tab {
       const dialog = this.page instanceof BrowsePage ? await this.page.dialog(signal) : undefined;
       if (dialog) return { dialog };
       const generation = this.#generation;
-      const loading = await this.#loading(signal);
+      const loading = await this.#readiness(signal);
       const raw = await this.#capture(signal);
       signal?.throwIfAborted();
       if (generation !== this.#generation || !this.trusted) throw new Error("Page changed during observation.");
+      if (loading && "challenge" in loading) {
+        this.#clickedFrom = undefined;
+        return { ...raw, embedded: loading.challenge, loading: undefined };
+      }
       const shape = createHash("sha256").update(JSON.stringify(raw.tree)).digest("base64");
       if (this.page instanceof BrowsePage && this.page.returned) {
         this.page.returned = false;
@@ -314,7 +319,7 @@ export class Tab {
         this.#waitedFor = reason;
         this.#clickedFrom = undefined;
         this.#lastShape = shape;
-        return { ...raw, loading: reason };
+        return { ...raw, loading: reason, embedded: undefined };
       }
       await delay(100, undefined, signal ? { signal } : {});
     }
@@ -408,6 +413,7 @@ export class Tab {
       requestedPath: check?.requestedPath,
       httpStatus: this.#httpStatus(meta.url),
       challenge: this.page instanceof BrowsePage ? this.page.challenge : undefined,
+      embedded: raw.embedded,
       truncated,
       actionError: check?.actionError,
       pathname: current.pathname,
@@ -432,22 +438,22 @@ export class Tab {
         resumeNotice = "Resume path not saved (transient or token-bearing path).";
       }
     }
-    const challengeNotice = this.#inChallenge && !this.notice
-      ? "Verification challenge detected. Session stays open 30 minutes for human takeover in the dashboard without polling."
+    const challengeNotice = this.#inChallenge && (raw.embedded || !this.notice)
+      ? "Leave this session open. Ask the user to complete verification at https://browsa.triiq.xyz and hand back. Held for 30 minutes without polling."
       : undefined;
     const news = this.page instanceof BrowsePage ? this.page.news : "";
     if (this.page instanceof BrowsePage) this.page.clearNews();
     const loadingNotice = raw.loading
       ? `Page still loading (${raw.loading}). Content may be missing. Observe again or use waitFor.`
       : undefined;
-    const notices = [news, this.notice, loadingNotice].filter(Boolean).join(" ");
+    const notices = [news, this.notice, challengeNotice, challengeNotice ? undefined : loadingNotice].filter(Boolean).join(" ");
     const error = !check?.actionError && rendered.outcome?.verified === false
       ? verificationError(rendered.outcome, check?.completed ?? 0)
       : undefined;
     return {
       session: this.session,
       revision: generation,
-      notice: notices || (truncated ? "Large page. Browser snapshot truncated." : undefined) || challengeNotice || resumeNotice,
+      notice: notices || (truncated ? "Large page. Browser snapshot truncated." : undefined) || resumeNotice,
       ...(raw.loading ? { loading: raw.loading } : {}),
       ...(resumeDropped ? { resumeDropped } : {}),
       ...rendered,
@@ -687,6 +693,15 @@ export class Tab {
       try {
         for (const item of steps) {
           signal.throwIfAborted();
+          const previous = steps[completed - 1];
+          if (previous?.action === "click" || previous?.action === "press") {
+            const readiness = await this.#readiness(signal, true);
+            if (readiness && "challenge" in readiness) {
+              uncertain = true;
+              error = "Verification required. Remaining actions skipped.";
+              break;
+            }
+          }
           const target = item.ref !== undefined ? this.#view.refs.get(item.ref) : undefined;
           if (item.ref !== undefined && !target) {
             if (completed === 0) refused = true;
@@ -768,9 +783,13 @@ export class Tab {
       this.#clickedFrom = dialog || steps[completed - 1]?.action === "click" || steps[completed - 1]?.action === "press" ? shapeBefore : undefined;
     }
     if (waitFor && !error && !signal.aborted && this.trusted) {
+      const readiness = await this.#readiness(signal);
       const state = waitFor.state ?? "visible";
       try {
-        if (this.page instanceof BrowsePage) {
+        if (readiness && "challenge" in readiness) {
+          uncertain = true;
+          error = "Verification required. Skipped waitFor.";
+        } else if (this.page instanceof BrowsePage) {
           if (this.page.paused) throw new Error("Dialog open");
           await this.page.wait(waitFor, signal);
         }

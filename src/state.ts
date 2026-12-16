@@ -41,6 +41,7 @@ export type SignalInput = {
   title: string;
   requestedPath?: string | undefined;
   httpStatus?: number | undefined;
+  embedded?: string | undefined;
   challenge?: { status: string; recommendation: string } | undefined;
   truncated?: boolean | undefined;
   actionError?: string | undefined;
@@ -190,6 +191,7 @@ export function assessPage(input: SignalInput): Outcome {
     .map(row => row.description);
   const ambientExpiryEvidence = signedInEvidence.length ? signedOutEvidence : expiryEvidence;
 
+  if (input.embedded) addEvidence(challengeEvidence, input.embedded);
   if (input.challenge?.status === "blocked") {
     addEvidence(challengeEvidence, `challenge: ${input.challenge.recommendation}`);
   }

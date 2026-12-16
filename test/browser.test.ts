@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { promisify } from "node:util";
 import { chromium } from "playwright-core";
 import { fixture, ref } from "./fixture.ts";
-import { pageLoading } from "../src/ready.ts";
+import { pageReadiness } from "../src/ready.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -1137,8 +1137,72 @@ test("provisional text is recognized by meaning while settled, dense and unrelat
   ];
   for (const [html, reason, placeholder] of cases) {
     await page.setContent(html);
-    const loading = await page.evaluate(pageLoading);
+    const loading = await page.evaluate(pageReadiness, false);
+    assert.ok(!loading || "reason" in loading);
     assert.equal(loading?.reason, reason, html);
     assert.equal(loading?.placeholder, placeholder, html);
+  }
+});
+
+test("a blocked login gets a bounded handoff even with a collapsed Turnstile widget", async t => {
+  const f = await fixture(t, 400);
+  const client = await f.client();
+  const login = await client.call("open", { path: "/embedded-login" });
+  assert.ok(login.session && login.view);
+  assert.equal(login.outcome?.state, "signed_out");
+  const blocked = await client.call("run", {
+    session: login.session, revision: login.revision,
+    steps: [{ action: "click", ref: ref(login.view, "button Log In") }, { action: "scroll", deltaY: 200 }],
+    expect: { signedIn: true },
+  }, true);
+  assert.equal(blocked.completed, 1);
+  assert.equal(blocked.outcome?.state, "challenge");
+  assert.equal(blocked.outcome?.verified, false);
+  assert.ok(blocked.outcome?.evidence?.includes("Turnstile"));
+  assert.match(blocked.notice ?? "", /https:\/\/browsa\.triiq\.xyz/);
+  assert.equal(blocked.loading, undefined);
+  await new Promise(resolve => setTimeout(resolve, 550));
+  const resumed = await client.call("open", { resume: true, session: login.session });
+  assert.equal(resumed.outcome?.state, "challenge");
+  const next = await client.call("run", { session: login.session, revision: resumed.revision, navigate: "/next" });
+  assert.notEqual(next.outcome?.state, "challenge");
+  assert.doesNotMatch(next.notice ?? "", /verification/);
+});
+
+test("visible verification widgets exclude badges, hidden frames and incidental text", async t => {
+  const browser = await chromium.launch({ headless: false, chromiumSandbox: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.route("**/*", route => route.fulfill({ body: "" }));
+  const turnstile = "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/g/turnstile/if/ov2";
+  const anchor = "https://www.google.com/recaptcha/api2/anchor";
+  const frame = (src: string, style = "") => '<iframe src="' + src + '" style="' + style + '"></iframe>';
+  const cases: [string, string?][] = [
+    [frame(turnstile), "Turnstile"],
+    ['<iframe id="cf-chl-widget-widget"></iframe>', "Turnstile"],
+    ['<form><input type="password"><input type="hidden" name="cf-turnstile-response"><button type="submit" disabled></button></form>', "Turnstile"],
+    ['<form><input type="password"><input type="hidden" name="cf-turnstile-response" value="complete"><button type="submit" disabled></button></form>'],
+    ['<div id="turnstile_widget" style="height:65px"></div>', "Turnstile"],
+    ['<div class="cf-turnstile" style="height:65px"></div>', "Turnstile"],
+    [frame(anchor), "reCAPTCHA"],
+    [frame("https://www.recaptcha.net/recaptcha/enterprise/bframe"), "reCAPTCHA"],
+    [frame("https://newassets.hcaptcha.com/captcha/v1/hash/static/hcaptcha.html#frame=challenge"), "hCaptcha"],
+    [frame(anchor + "?size=invisible")],
+    ['<div class="grecaptcha-badge">' + frame(anchor) + "</div>"],
+    [frame(turnstile, "display:none")],
+    [frame(turnstile, "width:0;height:0")],
+    [frame(turnstile, "position:absolute;left:-10000px")],
+    ['<div style="opacity:0">' + frame(anchor) + "</div>"],
+    ['<div class="cf-turnstile" style="height:65px">' + frame(turnstile, "visibility:hidden") + "</div>"],
+    [frame("https://example.test/recaptcha/api2/anchor")],
+    [frame("https://challenges.cloudflare.com/help")],
+    ['<div id="turnstile_widget"></div><p>Learn about human verification and CAPTCHA</p>'],
+    ['<form><input type="password"><button disabled>Log In</button></form>'],
+    ['<form><input type="password"><input type="hidden" name="cf-turnstile-response"><button>Log In</button></form>'],
+  ];
+  for (const [html, expected] of cases) {
+    await page.setContent(html);
+    const result = await page.evaluate(pageReadiness, true);
+    assert.equal(result && "challenge" in result ? result.challenge : undefined, expected, html);
   }
 });

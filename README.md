@@ -12,19 +12,19 @@ Page JavaScript only observes. Never set DOM values, script clicks, synthesize e
 
 - [x] Helium via Browse/MCP: open and restricted profiles, agent tabs, real inputs, stale-ref guards, takeover/revocation aborts, grants across MCP and `/files/*`.
 - [x] Scoped Deadbolt `secret` fill on top-level refs: `agents` rules, origin/field/form checks, recent-secret redaction, `--watch` reconnects.
-- [x] Durability: restarts keep persistent and session cookies (`restore_on_startup: 1`) and sanitized paths; SIGKILL recovers without replay.
+- [x] CDP close flushes cookies and localStorage. Session cookies restore after clean and crashed exits.
 - [x] Exclusive leases, live reattach, safe `profiles` metadata, 30m challenge/handback hold. Disk transfers (staged UUID uploads, metadata-only `download:{ref}`), cross-profile isolation.
 - [x] Deployed slim image (3.2 → 1.3 GB, `61c72d5`); profiles/grants kept, Helium/Access/OAuth verified.
 - [x] Popups: one your action opens becomes current. Its opener returns on close. Only observation retries (5s) during redirects. Popups stop the batch. Several or untrusted are announced.
 - [x] Readiness: bounded waits for blank shells, busy regions, loading/status text, empty tables and sparse empty states (provisional 5s; sidebars ignored). `loading` never proves absence. `maxChars` 1000–24000.
-- [x] Sign-in verdicts: weak or conflicting evidence is `uncertain`.
+- [x] Sign-in: embedded CAPTCHAs trigger handoff. Weak evidence is `uncertain`.
 - [x] `screenshot`, `dialog` and document status: re-read after tab switches and late navigation. HTTP ≥400 never verifies `expect`.
 - [x] Blind trials (earlier candidate): 12/12 twice, no duplicate writes.
 - [x] All 3 SaaS reads and Google passed (`2391bb3`); SSO/empty-page fixes tested offline.
 - [x] Offline T3 on `2391bb3` passed popup, board and chart checks via stdio.
 - [x] T3 OAuth on three hosts and Eve service token each listed tools and granted profiles.
 - [x] Dashboard: WS CDP screencast & input (copy/cut/paste/undo) on takeover including secret screens; agent mode hides secret previews.
-- [ ] **Next proof**: the popup-return and false-empty fixes on real sites.
+- [ ] **Next proof**: Regal login across relaunch, popup return and false empties.
 - [ ] Test OAuth revocation with a disposable client.
 
 ## Limitations
@@ -62,6 +62,6 @@ Rules bind `identity`+`profile` to `vault: "agents"` (+ `tags`, PSL/alias URL ma
 
 ## Run
 
-Linux, Node 24.12+, pinned pnpm, Xvfb, xauth, Chromium deps. `pnpm install --frozen-lockfile`, `pnpm exec playwright-core install --no-shell chromium`, `pnpm run check`, `pnpm run bench`. Sandboxed Helium uses the image, `compose.yaml` security options, read-only `test` and `scripts`, no data volume: `xvfb-run -a node --test --test-concurrency=1 test/helium-{page,popup,workflow}.ts`. `helium.ts` needs internet.
+Linux, Node 24.12+, pinned pnpm, Xvfb, xauth, Chromium deps. `pnpm install --frozen-lockfile`, `pnpm exec playwright-core install --no-shell chromium`, `pnpm run check`, `pnpm run bench`. Sandboxed Helium uses the image, `compose.yaml` security options, read-only `test` and `scripts`, no data volume: `xvfb-run -a node --test --test-concurrency=1 test/helium-{page,popup,storage,workflow}.ts`. `helium.ts` needs internet.
 
 Configure Cloudflare Access apps for dashboard (7318) and MCP (7317) via `BROWSA_ACCESS` JSON (`team`, `owner`, `dashboard`, `mcp`). Idle limits: 10m agent, 30m human/challenge/handback.

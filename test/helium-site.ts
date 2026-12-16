@@ -29,7 +29,7 @@ export type Result = {
   tabs?: { id: number; url: string; current: boolean; opener?: number }[];
 };
 
-export type SitePage = string | { status: number; html: string };
+export type SitePage = string | { status: number; html: string; cookies?: string[] };
 type Block = { type: string; text?: string; data?: string; mimeType?: string };
 
 export const identity = "agent@example.test";
@@ -47,16 +47,20 @@ export async function heliumSite(t: TestContext, hosts: string[], pages: Record<
   const pin = createHash("sha256")
     .update(new X509Certificate(cert).publicKey.export({ type: "spki", format: "der" })).digest("base64");
   const posts: string[] = [];
+  const cookieNames = new Map<string, string[]>();
   const site = createServer({ cert, key: await readFile(keyPath) }, (req, res) => {
     if (req.method === "POST") posts.push(req.url ?? "");
+    cookieNames.set(req.url ?? "", (req.headers.cookie ?? "").split("; ").map(pair => pair.split("=")[0]!).sort());
     const found = pages[(req.headers.host ?? "") + (req.url ?? "")];
     const page = typeof found === "string" ? { status: 200, html: found } : found;
+    if (page?.cookies) res.setHeader("Set-Cookie", page.cookies);
     res.writeHead(page?.status ?? 204, { "Content-Type": "text/html; charset=utf-8" }).end(page && `<!doctype html>${page.html}`);
   });
   site.listen(0, "127.0.0.1");
   await once(site, "listening");
   const address = site.address();
   assert.ok(address && typeof address === "object");
+  let browser: childProcess.ChildProcess;
   const spawn = childProcess.spawn;
   t.mock.method(childProcess, "spawn", (file: string, args: string[], options: childProcess.SpawnOptions) => {
     if (file === "/opt/helium/helium") {
@@ -67,7 +71,9 @@ export async function heliumSite(t: TestContext, hosts: string[], pages: Record<
         `--host-resolver-rules=${hosts.map(host => `MAP ${host} 127.0.0.1:${address.port}`).join(",")}`,
       );
     }
-    return spawn(file, args, options);
+    const child = spawn(file, args, options);
+    if (file === "/opt/helium/helium") browser = child;
+    return child;
   });
   syncBuiltinESMExports();
   const registry = new Registry(root, 90000);
@@ -106,5 +112,5 @@ export async function heliumSite(t: TestContext, hosts: string[], pages: Record<
   const click = (page: Result, label: string) => ({ action: "click", ref: refOf(page, label) });
   const run = (page: Result, command: object, error = false) =>
     call("run", { session: page.session, revision: page.revision, ...command }, error);
-  return { registry, posts, blocks, call, refOf, click, run };
+  return { registry, cookieNames, crash: () => browser.kill("SIGKILL"), posts, blocks, call, refOf, click, run };
 }

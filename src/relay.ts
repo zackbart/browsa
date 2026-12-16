@@ -2,7 +2,7 @@ import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import type { Duplex } from "node:stream";
+import { Writable, Readable, type Duplex } from "node:stream";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -19,7 +19,14 @@ async function stop(child: ChildProcess) {
   const pid = child.pid;
   if (!pid || child.exitCode !== null || child.signalCode !== null) return;
   const closed = once(child, "exit");
-  child.kill();
+  const pipe = child.stdio[3];
+  let fallback: NodeJS.Timeout | undefined;
+  if (pipe instanceof Writable && pipe.writable) {
+    pipe.write(JSON.stringify({ id: 1, method: "Browser.close" }) + "\0");
+    fallback = setTimeout(() => child.kill(), 4000);
+  } else {
+    child.kill();
+  }
   const timer = setTimeout(() => {
     try {
       process.kill(-pid, "SIGKILL");
@@ -30,6 +37,7 @@ async function stop(child: ChildProcess) {
   try {
     await closed;
   } finally {
+    clearTimeout(fallback);
     clearTimeout(timer);
   }
 }
@@ -393,11 +401,14 @@ export async function launchRelay(
     await configureDownloads(heliumDir, downloads);
     const browser = spawn("/opt/helium/helium", [
       "--user-data-dir=" + heliumDir, "--load-extension=" + extension,
-      "--restore-last-session", "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
+      "--hide-crash-restore-bubble", "--remote-debugging-pipe", "--restore-last-session", "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
       "--disable-quic", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
       "--proxy-server=" + proxy.url, "--proxy-bypass-list=<-loopback>",
       "--window-size=1280,720", "about:blank",
-    ], { env: base, stdio: "ignore", detached: true });
+    ], { env: base, stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"], detached: true });
+    browser.stdio[3]?.on("error", () => {});
+    browser.stdio[4]?.on("error", () => {});
+    if (browser.stdio[4] instanceof Readable) browser.stdio[4].resume();
     watch(browser);
     while (!(await call("status")).structuredContent?.connected) {
       await delay(80, undefined, { signal: startup });

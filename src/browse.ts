@@ -5,7 +5,7 @@ import { listDownloads, readDownloadChunk, resolveStagedUpload, snapshotDownload
 import { allowedUrl, resolveTargetUrl } from "./network.ts";
 import type { Input } from "./profile.ts";
 import type { NativeDialog, Relay, RelayTab } from "./relay.ts";
-import { type Loading, pageLoading } from "./ready.ts";
+import { type Readiness, pageReadiness } from "./ready.ts";
 import { hasVisibleSecretInput, inspectSecretField, performSecretFill, type SecretCheck, type SecretInput } from "./secret.ts";
 import { type FrameScan, Picture, scanFrame, ScreenshotRefused } from "./screenshot.ts";
 import type { Step, TabCommand, Wait } from "./tab.ts";
@@ -312,18 +312,18 @@ export class BrowsePage {
     }
   }
 
-  async loading(signal?: AbortSignal): Promise<Loading | undefined> {
+  async readiness(afterInput: boolean, signal?: AbortSignal): Promise<Readiness> {
     const reply = await this.#relay.call("eval", {
       tab: this.#tab,
-      expression: `({ loading: (${pageLoading.toString()})(), status: performance.getEntriesByType("navigation")[0]?.responseStatus })`,
+      expression: `({ readiness: (${pageReadiness.toString()})(${afterInput}), status: performance.getEntriesByType("navigation")[0]?.responseStatus })`,
       timeout: 2000,
     }, 3000, signal);
-    const value = reply.structuredContent?.value as { loading?: Loading; status?: number } | undefined;
+    const value = reply.structuredContent?.value as { readiness?: Readiness; status?: number } | undefined;
     if (value?.status && value.status !== this.httpStatus) {
       if (this.httpStatus && this.httpStatus >= 400 && !this.challenge) this.notice = "";
       this.#outcome({ status: value.status, ...(this.challenge ? { challenge: this.challenge } : {}) });
     }
-    return value?.loading;
+    return value?.readiness;
   }
 
   async #tabs(signal?: AbortSignal) {
