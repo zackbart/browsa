@@ -42,6 +42,53 @@ async function stop(child: ChildProcess) {
   }
 }
 
+export const VIEWPORT = { width: 1280, height: 720 };
+
+type PipeReply = { id?: number; result?: Record<string, unknown>; error?: { message?: string } };
+
+function browserPipe(child: ChildProcess) {
+  const input = child.stdio[3];
+  const output = child.stdio[4];
+  const waiting = new Map<number, (reply: PipeReply) => void>();
+  let nextId = 2;
+  let buffered = "";
+  if (output instanceof Readable) {
+    output.setEncoding("utf8");
+    output.on("data", (chunk: string) => {
+      const messages = (buffered + chunk).split("\0");
+      buffered = messages.pop() ?? "";
+      for (const text of messages) {
+        const reply = JSON.parse(text) as PipeReply;
+        if (reply.id === undefined) continue;
+        waiting.get(reply.id)?.(reply);
+        waiting.delete(reply.id);
+      }
+    });
+  }
+  return (method: string, params: Record<string, unknown> = {}) => new Promise<Record<string, unknown>>((resolve, reject) => {
+    if (!(input instanceof Writable) || !input.writable) return reject(new Error("Browser pipe closed"));
+    const id = nextId++;
+    const timer = setTimeout(() => {
+      waiting.delete(id);
+      reject(new Error(method + " timed out"));
+    }, 3000);
+    waiting.set(id, reply => {
+      clearTimeout(timer);
+      if (reply.result) resolve(reply.result);
+      else reject(new Error(method + ": " + (reply.error?.message ?? "failed")));
+    });
+    input.write(JSON.stringify({ id, method, params }) + "\0");
+  });
+}
+
+async function fitContents(send: ReturnType<typeof browserPipe>) {
+  const { targetInfos } = await send("Target.getTargets") as { targetInfos?: { targetId: string; type: string }[] };
+  const page = targetInfos?.find(target => target.type === "page");
+  if (!page) throw new Error("No page target");
+  const { windowId } = await send("Browser.getWindowForTarget", { targetId: page.targetId });
+  await send("Browser.setContentsSize", { windowId, ...VIEWPORT });
+}
+
 async function configureDownloads(profileDir: string, downloadsDir: string) {
   const defaultDir = join(profileDir, "Default");
   await mkdir(defaultDir, { recursive: true, mode: 0o700 });
@@ -182,8 +229,8 @@ export async function launchRelay(
       await cdp(tabId, "Page.startScreencast", {
         format: "jpeg",
         quality: 55,
-        maxWidth: 1280,
-        maxHeight: 720,
+        maxWidth: VIEWPORT.width,
+        maxHeight: VIEWPORT.height,
         everyNthFrame: 1,
       });
     } catch (error) {
@@ -404,15 +451,16 @@ export async function launchRelay(
       "--hide-crash-restore-bubble", "--remote-debugging-pipe", "--restore-last-session", "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
       "--disable-quic", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
       "--proxy-server=" + proxy.url, "--proxy-bypass-list=<-loopback>",
-      "--window-size=1280,720", "about:blank",
+      "--window-size=" + VIEWPORT.width + "," + VIEWPORT.height, "about:blank",
     ], { env: base, stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"], detached: true });
     browser.stdio[3]?.on("error", () => {});
     browser.stdio[4]?.on("error", () => {});
-    if (browser.stdio[4] instanceof Readable) browser.stdio[4].resume();
+    const send = browserPipe(browser);
     watch(browser);
     while (!(await call("status")).structuredContent?.connected) {
       await delay(80, undefined, { signal: startup });
     }
+    await fitContents(send).catch(() => {});
     await rm(pairing);
     return context;
   } catch (error) {

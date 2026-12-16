@@ -7,7 +7,7 @@ const Profile = Schema.Struct({
   name: Schema.String, origin: Schema.String, trusted: Schema.Array(Schema.String), state: Schema.String, session: Schema.String,
   notice: Schema.String, blocked: Schema.Boolean, control: Schema.String, owner: Schema.String, grants: Schema.Array(Schema.String),
 });
-const Dashboard = Schema.Struct({ owner: Schema.String, profiles: Schema.Array(Profile), demo: Schema.Boolean, vault: Schema.optional(Schema.String) });
+const Dashboard = Schema.Struct({ owner: Schema.String, profiles: Schema.Array(Profile), demo: Schema.Boolean, vault: Schema.optional(Schema.String), vnc: Schema.optional(Schema.String) });
 const Message = UiSchema.TaggedEnum({
   Updated: { data: Dashboard, selected: Schema.String },
   Failed: { reason: Schema.String },
@@ -65,6 +65,7 @@ const App = Html.component({
     if (!m.data) return h.p.class("loading").children(m.error || "Opening Browsa…");
     const p = m.data.profiles.find(item => item.name === m.selected);
     const name = p?.name ?? "";
+    const vnc = m.data.vnc;
     const active = !!p?.session;
     const human = p?.state === "human";
     const panel = (value: string) => Message.Panel({ value });
@@ -104,11 +105,16 @@ const App = Html.component({
               : active && h.div.key(item.session).class("stage").children(
                 h.canvas.attrs({
                   id: "screen", width: "1280", height: "720", role: "img", "aria-label": "Live browser tab",
-                  tabindex: human ? "0" : "-1", "data-profile": name, "data-session": item.session, "data-control": item.control,
+                  "data-profile": name, "data-session": item.session, "data-control": item.control,
+                }),
+                h.textarea.attrs({
+                  id: "keys", "aria-label": "Type into the live browser tab", tabindex: human ? "0" : "-1",
+                  autocapitalize: "off", autocomplete: "off", autocorrect: "off", spellcheck: "false",
                 }),
                 h.div.attrs({ id: "screen-status", class: "stage-status", role: "status", hidden: "" }),
               ),
-            active && human && h.p("Click the tab to type. Esc leaves." + (item.owner ? "" : " Any granted agent can claim this tab after handback.")),
+            active && human && h.p.children("Click the tab to type. Esc leaves.", item.owner ? "" : " Any granted agent can claim this tab after handback.",
+              vnc && " Site verification check? ", vnc && h.a.attrs({ href: vnc, target: "_blank", rel: "noreferrer" }).children("Open the full browser")),
           ),
         );
       })),

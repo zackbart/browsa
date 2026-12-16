@@ -37,7 +37,9 @@ i{width:7px;height:7px;border-radius:50%;background:#b8bfcd}
 .detail .buttons>:first-child{margin-right:auto}
 .stage{position:relative;width:100%;aspect-ratio:16/9;border-radius:6px;background:#f5f6fa;overflow:hidden}
 #screen{display:block;width:100%;height:100%;border-radius:6px;background:#f5f6fa;touch-action:none}
-#screen[tabindex="0"]{cursor:default}
+#keys{position:absolute;left:0;top:0;width:1px;height:1px;padding:0;border:0;opacity:0;resize:none;font-size:16px;pointer-events:none}
+.stage:focus-within{outline:2px solid var(--blue);outline-offset:2px}
+a{color:var(--blue);font-weight:600}
 .stage-status{position:absolute;inset:0;display:grid;place-items:center;padding:24px;text-align:center;font-size:13px;font-weight:500;color:var(--muted);background:#f5f6fa}
 .stage-status[hidden]{display:none}
 dialog{color:inherit;padding:24px;width:min(410px,100% - 32px);border:none;border-radius:14px;box-shadow:0 12px 60px #1423491a}

@@ -14,23 +14,22 @@ Page JavaScript only observes. Never set DOM values, script clicks, synthesize e
 - [x] Scoped Deadbolt `secret` fill on top-level refs: `agents` rules, origin/field/form checks, recent-secret redaction, `--watch` reconnects.
 - [x] CDP close flushes cookies and localStorage. Session cookies restore after clean and crashed exits.
 - [x] Exclusive leases, live reattach, safe `profiles` metadata, 30m challenge/handback hold. Disk transfers (staged UUID uploads, metadata-only `download:{ref}`), cross-profile isolation.
-- [x] Deployed slim image (3.2 → 1.3 GB, `61c72d5`); profiles/grants kept, Helium/Access/OAuth verified.
+- [x] Slim image (`61c72d5`) deployed; grants, Access and OAuth verified.
 - [x] Popups: one your action opens becomes current. Its opener returns on close. Only observation retries (5s) during redirects. Popups stop the batch. Several or untrusted are announced.
 - [x] Readiness: bounded waits for blank shells, busy regions, loading/status text, empty tables and sparse empty states (provisional 5s; sidebars ignored). `loading` never proves absence. `maxChars` 1000–24000.
 - [x] Sign-in: embedded CAPTCHAs trigger handoff. Weak evidence is `uncertain`.
 - [x] `screenshot`, `dialog` and document status: re-read after tab switches and late navigation. HTTP ≥400 never verifies `expect`.
-- [x] Blind trials (earlier candidate): 12/12 twice, no duplicate writes.
-- [x] All 3 SaaS reads and Google passed (`2391bb3`); SSO/empty-page fixes tested offline.
-- [x] Offline T3 on `2391bb3` passed popup, board and chart checks via stdio.
-- [x] T3 OAuth on three hosts and Eve service token each listed tools and granted profiles.
-- [x] Dashboard: WS CDP screencast & input (copy/cut/paste/undo) on takeover including secret screens; agent mode hides secret previews.
+- [x] `2391bb3`: 3 SaaS reads, Google, offline T3 passed; earlier blind trials 12/12 twice. T3 OAuth (3 hosts) and Eve token listed tools, profiles.
+- [x] Dashboard: WS CDP screencast & input (copy/cut/paste/undo, IME) on takeover including secret screens; agent mode hides secret previews. Contents pinned to 1280×720; clicks map 1:1.
+- [x] `compose.vnc.yaml`: tailnet noVNC 7319/VNC 5900 for real-input checks via `BROWSA_VNC_URL`. No clipboard sync.
 - [ ] **Next proof**: Regal login across relaunch, popup return and false empties.
 - [ ] Test OAuth revocation with a disposable client.
 
 ## Limitations
 
 - Readiness and sign-in verdicts are heuristics. Empty states can be wrong after 5s. Late data without a loading signal is undetectable. Slow openers can be stale.
-- Up to 9 relays share a Linux x86-64 browser container, OS user and Xvfb display.
+- Up to 9 relays share a Linux x86-64 browser container, OS user and X display.
+- CPU rendering: animated blurs (Regal login) pin a core at ~10 fps.
 - First in-tab navigation after launch: ~11s.
 - Cookies/`localStorage` unflushed at SIGKILL may be lost.
 - `scripts/file.ts` needs the owner's Access identity: `CF_ACCESS_CLIENT_ID`/`SECRET` or `CF_ACCESS_JWT`. Transfers ≤2 MiB.

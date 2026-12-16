@@ -28,6 +28,7 @@ export class Registry {
   readonly demo: boolean;
   resolveSecret?: ResolveSecret;
   vaultStatus?: () => VaultState;
+  vnc?: string;
 
   constructor(root: string, idleMs: number, demo = false) {
     this.root = root;

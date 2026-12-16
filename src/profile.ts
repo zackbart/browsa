@@ -10,7 +10,7 @@ import { BrowsePage, DialogOpenError, readSelectedText } from "./browse.ts";
 import type { ResolveSecret } from "./credentials.ts";
 import { MAX_FILE_BYTES, pruneDownloads, readDownloadBytes, safeDownloadName, stageUpload } from "./files.ts";
 import { allowedUrl, resolveTargetUrl, siteProxy } from "./network.ts";
-import { launchRelay } from "./relay.ts";
+import { launchRelay, VIEWPORT } from "./relay.ts";
 import { type Expect, reusablePath } from "./state.ts";
 import { Tab, type runInput } from "./tab.ts";
 import { type ViewMode } from "./view.ts";
@@ -47,7 +47,7 @@ export type StreamListener = {
   onStatus: (status: StreamStatus) => void;
 };
 
-const point = { x: z.int().min(0).max(1279), y: z.int().min(0).max(719) };
+const point = { x: z.int().min(0).max(VIEWPORT.width - 1), y: z.int().min(0).max(VIEWPORT.height - 1) };
 const mouseButton = z.enum(["left", "middle", "right"]);
 export const inputEvent = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("click"), ...point, button: mouseButton.optional(), clickCount: z.int().min(1).max(3).optional() }),
@@ -280,7 +280,7 @@ export class Profile {
         headless: false, chromiumSandbox: true,
         ...(process.env.BROWSA_ENGINE === "helium" ? { executablePath: "/opt/helium/helium" } : {}),
         handleSIGINT: false, handleSIGTERM: false,
-        serviceWorkers: "block", acceptDownloads: true, viewport: { width: 1280, height: 720 },
+        serviceWorkers: "block", acceptDownloads: true, viewport: VIEWPORT,
         ...(proxy ? { proxy: { server: proxy.url, bypass: "<-loopback>" } } : {}),
         args: ["--disable-quic", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"],
         env: { HOME: process.env.HOME, PATH: process.env.PATH, DISPLAY: process.env.DISPLAY, XAUTHORITY: process.env.XAUTHORITY },
@@ -626,8 +626,8 @@ export class Profile {
         await cdp.send("Page.startScreencast", {
           format: "jpeg",
           quality: 55,
-          maxWidth: 1280,
-          maxHeight: 720,
+          maxWidth: VIEWPORT.width,
+          maxHeight: VIEWPORT.height,
           everyNthFrame: 1,
         });
       }

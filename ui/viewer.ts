@@ -2,6 +2,10 @@ function screen() {
   return document.querySelector<HTMLCanvasElement>("#screen");
 }
 
+function keys() {
+  return document.querySelector<HTMLTextAreaElement>("#keys");
+}
+
 function statusOverlay() {
   return document.querySelector<HTMLDivElement>("#screen-status");
 }
@@ -61,7 +65,8 @@ async function pumpFrames(ws: WebSocket) {
         const canvas = screen();
         const ctx = canvas?.getContext("2d");
         if (canvas && ctx) {
-          ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+          if (bitmap.width < canvas.width || bitmap.height < canvas.height) clearCanvas(canvas);
+          ctx.drawImage(bitmap, 0, 0);
           setOverlay("");
         }
         bitmap.close();
@@ -114,7 +119,7 @@ function handleMessage(canvas: HTMLCanvasElement, ws: WebSocket, data: unknown) 
     return;
   }
   if (message.type === "inputError") {
-    canvas.blur();
+    keys()?.blur();
   }
 }
 
@@ -203,7 +208,7 @@ function sendInput(canvas: HTMLCanvasElement, event: object) {
       return;
     }
     if (response.status !== 204) throw new Error();
-  }).catch(() => { canvas.blur(); });
+  }).catch(() => { keys()?.blur(); });
 }
 
 function sendTextChunks(canvas: HTMLCanvasElement, value: string) {
@@ -215,11 +220,11 @@ function sendTextChunks(canvas: HTMLCanvasElement, value: string) {
 
 function point(canvas: HTMLCanvasElement, event: MouseEvent) {
   const box = canvas.getBoundingClientRect();
-  const x = Math.floor(1280 * (event.clientX - box.left) / box.width);
-  const y = Math.floor(720 * (event.clientY - box.top) / box.height);
+  const x = Math.floor(canvas.width * (event.clientX - box.left) / box.width);
+  const y = Math.floor(canvas.height * (event.clientY - box.top) / box.height);
   return {
-    x: Math.max(0, Math.min(1279, Number.isFinite(x) ? x : 0)),
-    y: Math.max(0, Math.min(719, Number.isFinite(y) ? y : 0)),
+    x: Math.max(0, Math.min(canvas.width - 1, Number.isFinite(x) ? x : 0)),
+    y: Math.max(0, Math.min(canvas.height - 1, Number.isFinite(y) ? y : 0)),
   };
 }
 
@@ -259,7 +264,7 @@ document.addEventListener("pointerdown", event => {
   const canvas = screen();
   if (!canvas?.dataset.control || event.target !== canvas) return;
   cancelPendingMove();
-  canvas.focus({ preventScroll: true });
+  keys()?.focus({ preventScroll: true });
   const pos = point(canvas, event);
   const button = mouseButton(event.button);
   const now = performance.now();
@@ -327,6 +332,11 @@ document.addEventListener("pointermove", event => {
   }
 });
 
+document.addEventListener("mousedown", event => {
+  const canvas = screen();
+  if (canvas?.dataset.control && event.target === canvas) event.preventDefault();
+});
+
 document.addEventListener("contextmenu", event => {
   const canvas = screen();
   if (canvas?.dataset.control && event.target === canvas) event.preventDefault();
@@ -358,76 +368,60 @@ document.addEventListener("wheel", event => {
   }, 40);
 }, { passive: false });
 
-let lastPasteAt = 0;
+function typingTarget(event: Event) {
+  const canvas = screen();
+  const sink = keys();
+  if (!canvas?.dataset.control || !sink || event.target !== sink) return;
+  return { canvas, sink };
+}
+
+function flushTyped(event: Event) {
+  const target = typingTarget(event);
+  if (!target) return;
+  const text = target.sink.value;
+  target.sink.value = "";
+  if (text) sendTextChunks(target.canvas, text);
+}
 
 document.addEventListener("paste", event => {
-  const canvas = screen();
-  if (!canvas?.dataset.control || document.activeElement !== canvas) return;
-  const text = event.clipboardData?.getData("text/plain");
-  if (!text) return;
+  const target = typingTarget(event);
+  if (!target) return;
   event.preventDefault();
-  lastPasteAt = Date.now();
-  sendTextChunks(canvas, text);
+  const text = event.clipboardData?.getData("text/plain");
+  if (text) sendTextChunks(target.canvas, text);
 });
 
+document.addEventListener("compositionend", flushTyped);
+
+document.addEventListener("input", event => {
+  if (!(event as InputEvent).isComposing) flushTyped(event);
+});
+
+const shortcuts: Record<string, string> = { a: "Control+a", c: "Control+c", x: "Control+x", z: "Control+z", y: "Control+Shift+z" };
+
 document.addEventListener("keydown", event => {
-  const canvas = screen();
-  if (!canvas?.dataset.control || event.target !== canvas) return;
+  const target = typingTarget(event);
+  if (!target) return;
   if (event.key === "Escape") {
-    canvas.blur();
+    target.sink.blur();
     return;
   }
-  if (event.isComposing) return;
-  const mod = event.ctrlKey || event.metaKey;
-  if (mod && !event.altKey) {
+  if (event.isComposing || event.altKey) return;
+  if (event.ctrlKey || event.metaKey) {
     const lower = event.key.toLowerCase();
-    if (lower === "v" && !event.shiftKey) {
-      const triggeredAt = Date.now();
-      window.setTimeout(() => {
-        if (lastPasteAt >= triggeredAt) return;
-        const active = screen();
-        if (!active?.dataset.control || document.activeElement !== active) return;
-        void navigator.clipboard?.readText().then(text => {
-          if (text && screen() === active && active.dataset.control) sendTextChunks(active, text);
-        }).catch(() => {});
-      }, 40);
-      return;
-    }
-    if (lower === "a" && !event.shiftKey) {
-      event.preventDefault();
-      sendInput(canvas, { type: "key", value: "Control+a" });
-      return;
-    }
-    if (lower === "c" && !event.shiftKey) {
-      event.preventDefault();
-      sendInput(canvas, { type: "key", value: "Control+c" });
-      return;
-    }
-    if (lower === "x" && !event.shiftKey) {
-      event.preventDefault();
-      sendInput(canvas, { type: "key", value: "Control+x" });
-      return;
-    }
-    if (lower === "z") {
-      event.preventDefault();
-      sendInput(canvas, { type: "key", value: event.shiftKey ? "Control+Shift+z" : "Control+z" });
-      return;
-    }
-    if (lower === "y" && !event.shiftKey) {
-      event.preventDefault();
-      sendInput(canvas, { type: "key", value: "Control+Shift+z" });
-      return;
-    }
+    const shortcut = lower === "z" && event.shiftKey ? "Control+Shift+z" : event.shiftKey ? undefined : shortcuts[lower];
+    if (!shortcut) return;
+    event.preventDefault();
+    sendInput(target.canvas, { type: "key", value: shortcut });
     return;
   }
-  if (event.altKey) return;
   const value = event.shiftKey && event.key === "Tab" ? "Shift+Tab" : event.key;
   if (value.length === 1) {
     event.preventDefault();
-    sendInput(canvas, { type: "text", value });
+    sendInput(target.canvas, { type: "text", value });
     return;
   }
   if (!/^(Backspace|Delete|Tab|Shift\+Tab|Enter|ArrowLeft|ArrowRight|ArrowUp|ArrowDown|Home|End|PageUp|PageDown)$/.test(value)) return;
   event.preventDefault();
-  sendInput(canvas, { type: "key", value });
+  sendInput(target.canvas, { type: "key", value });
 });

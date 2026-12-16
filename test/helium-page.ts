@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { VIEWPORT } from "../src/relay.ts";
 import { heliumSite, identity } from "./helium-site.ts";
 
 const hosts = ["app.test", "idp.test"];
@@ -32,8 +33,20 @@ const pages = {
     <button onclick="setTimeout(()=>confirm('Later?'),2500)">Later</button>
     <button onclick="state.textContent='Name '+prompt('Name?')">Prompt</button>
     <button onclick="fetch('/other',{method:'POST'})">Other</button>`,
+  "app.test/spin": `<title>Spin</title><h1>Spin</h1><style>@keyframes turn{to{transform:rotate(1turn)}}</style>
+    <div style="width:40px;height:40px;background:#e00;animation:turn 1s linear infinite"></div>`,
   "app.test/greeting": `<title>Greeting</title><script>alert('Welcome')</script><h1>Greeted</h1>`,
 };
+
+function jpegSize(frame: Buffer) {
+  let offset = 2;
+  while (offset + 9 < frame.length) {
+    const marker = frame[offset + 1]!;
+    if (marker >= 0xc0 && marker <= 0xc3) return { width: frame.readUInt16BE(offset + 7), height: frame.readUInt16BE(offset + 5) };
+    offset += 2 + frame.readUInt16BE(offset + 2);
+  }
+  return { width: 0, height: 0 };
+}
 
 test("screenshots, native dialogs and document status through Helium MCP", async t => {
   const { registry, posts, blocks, call, click, run, refOf } = await heliumSite(t, hosts, pages);
@@ -189,6 +202,20 @@ test("screenshots, native dialogs and document status through Helium MCP", async
     await delay(2500);
     page = await call("run", { session: page.session, expect: { absent: "Order 7" } }, true);
     assert.equal(page.outcome?.httpStatus, 403);
+  });
+
+  await t.test("human takeover streams every frame at the exact viewport size", async () => {
+    await go("/spin");
+    const profile = registry.profiles.get("work")!;
+    await profile.take();
+    const sizes: { width: number; height: number }[] = [];
+    const stop = profile.stream(page.session!, { onFrame: frame => sizes.push(jpegSize(frame)), onStatus: () => {} });
+    await delay(1500);
+    stop();
+    assert.ok(sizes.length >= 3, `${sizes.length} frames`);
+    assert.deepEqual(sizes.filter(size => size.width !== VIEWPORT.width || size.height !== VIEWPORT.height), []);
+    profile.handBack();
+    page = await call("open", { profile: "work", resume: true, session: page.session });
   });
 
   await t.test("revoking the grant during a screenshot returns no image", async () => {

@@ -4,7 +4,7 @@ import type { ResolveSecret, SecretField } from "./credentials.ts";
 import { listDownloads, readDownloadChunk, resolveStagedUpload, snapshotDownloads, waitForNewDownload } from "./files.ts";
 import { allowedUrl, resolveTargetUrl } from "./network.ts";
 import type { Input } from "./profile.ts";
-import type { NativeDialog, Relay, RelayTab } from "./relay.ts";
+import { type NativeDialog, type Relay, type RelayTab, VIEWPORT } from "./relay.ts";
 import { type Readiness, pageReadiness } from "./ready.ts";
 import { hasVisibleSecretInput, inspectSecretField, performSecretFill, type SecretCheck, type SecretInput } from "./secret.ts";
 import { type FrameScan, Picture, scanFrame, ScreenshotRefused } from "./screenshot.ts";
@@ -133,7 +133,7 @@ export class BrowsePage {
   }
 
   async #size(signal?: AbortSignal) {
-    await this.#relay.call("emulate", { tab: this.#tab, viewport: { width: 1280, height: 720 } }, 10000, signal);
+    await this.#relay.call("emulate", { tab: this.#tab, viewport: VIEWPORT }, 10000, signal);
   }
 
   get paused() { return this.#paused; }

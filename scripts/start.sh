@@ -2,7 +2,7 @@
 set -eu
 export DISPLAY=:99
 if [ "${BROWSA_VNC:-0}" = "1" ]; then
-  Xvnc "$DISPLAY" -geometry 1280x720 -depth 24 -rfbport 5900 -SecurityTypes None -AlwaysShared=1 -AcceptCutText=1 -SendCutText=1 -nolisten tcp -localhost=0 &
+  Xvnc "$DISPLAY" -geometry 1300x800 -depth 24 -rfbport 5900 -SecurityTypes None -AlwaysShared=1 -AcceptCutText=1 -SendCutText=1 -nolisten tcp -localhost=0 &
   display_pid=$!
   for attempt in $(seq 1 100); do
     kill -0 "$display_pid"
