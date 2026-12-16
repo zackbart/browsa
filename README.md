@@ -1,52 +1,64 @@
 # Browsa
 
-Dedicated persistent browsers for agents over MCP: Aside's ordinary agent workflow on a server. Source of truth for development. Local checks only. Skip CI, releases and tags.
+Persistent browsers for agents over MCP: Aside's agent workflow on a server. Source of truth. Local checks only: no CI, releases or tags.
 
 ## Drive the browser
 
-**The browser is the source of truth.** Run one persistent headed [Helium](https://github.com/imputnet/helium-linux) profile per account/workspace through [OpenCode Browse](https://github.com/anomalyco/browse), with optional origin limits. Agents own tabs across calls, read compact snapshots with refs, drive real inputs (`click`, `fill`, `type`, `select`, `press`, `scroll`, `upload`), observe outcomes, and close/resume profiles.
+**The browser is the source of truth.** Run one persistent headed [Helium](https://github.com/imputnet/helium-linux) profile per account/workspace through [OpenCode Browse](https://github.com/anomalyco/browse), with optional origin limits. Agents own tabs, read compact snapshots with refs, drive real inputs, observe outcomes, close/resume profiles.
 
 Use page JavaScript for observation only — never DOM value assignment, scripted clicks, synthetic events, or direct POSTs/APIs. Pause for human verification via dashboard takeover. After an uncertain write, observe before acting; never replay automatically.
 
 ## Progress
 
-- [x] Persistent headed Helium via Browse/MCP: unrestricted HTTPS & restricted profiles, agent tabs, real inputs (`select` by label/value), stale-ref guards, takeover/revocation aborts, and grant revocation across MCP and `/files/*`.
-- [x] Scoped Deadbolt `secret` fill on top-level refs: host resolves `agents` items only, checks grant/origin/fields/effective form actions (`<base href>`, `formaction`)/top-level frames, redacts recent secrets, pauses secret frames, and reconnects `--watch` across restarts.
-- [x] Durability verified on fresh sandboxed image: restarts keep cookies/sanitized paths; SIGKILL recovers cleanly without stale locks or replay; 12 open/close cycles leak no processes/slots/`/tmp`; v1/v2 SQLite upgrades cleanly.
-- [x] Exclusive leases across shared identities (`open(resume:true, session)` live reattach), safe `profiles` metadata, unrestricted dashboard start URL, and 30m challenge/handback hold without polling.
-- [x] Disk file transfer (`scripts/file.ts` over `/files/{upload,download}`, staged `file` UUID uploads, metadata-only `download:{ref}`) keeping 1 MiB <1 KB/call, cross-profile isolation, plus no-snapshot `tab:"list"` and `download` list/read.
-- [x] Compact `changes` deltas (>10k-char pages, stable refs/truncation honesty), group-matched `controls`+`find`, explicit validation errors, `refused` vs `uncertain` writes, and safe tab titles/popup notices.
-- [x] Live compose deploy: volume migrated, persistent unrestricted profiles/owner grants, systemd user `--watch` worker (restart/reconnect verified), and CF Access dashboard/MCP gating + OAuth discovery.
-- [ ] **Next proof** — verify live CF Access OAuth revocation with an isolated disposable OAuth client (distinct from app grants).
+- [x] Helium via Browse/MCP: open and restricted profiles, agent tabs, real inputs, stale-ref guards, takeover/revocation aborts, grants across MCP and `/files/*`.
+- [x] Scoped Deadbolt `secret` fill on top-level refs: host-side `agents` rules, origin/field/form checks, recent-secret redaction, `--watch` reconnects.
+- [x] Durability: restarts keep cookies and sanitized paths; SIGKILL recovers without replay.
+- [x] Exclusive leases, live reattach, safe `profiles` metadata, 30m challenge/handback hold. Disk file transfer (`scripts/file.ts`, staged UUID uploads, metadata-only `download:{ref}`), cross-profile isolation.
+- [x] Live compose deploy with `--watch` worker, CF Access and OAuth discovery. **Live still runs `f1f8e4b`**, without `(local)` items.
+- [x] Popups (local): one your action opens becomes current; its opener returns on close. Popups stop the batch; several or untrusted are only announced.
+- [x] Readiness (local): bounded waits for blank shells, busy regions, loading/status text, empty tables and sparse empty states (provisional for 5s). `loading` never proves absence. `maxChars` 1000–24000.
+- [x] Conservative sign-in verdicts (local): weak or conflicting evidence is `uncertain`.
+- [x] `screenshot`, `dialog` and document status (local): status is re-read after tab switches and late navigation. HTTP ≥400 never verifies `expect`.
+- [x] Synthetic blind trials (local, CLI-driven): two randomized runs, each independently scored 12/12, zero silent wrong answers, zero duplicate or unrequested writes. Retest: 103 calls, 5 min, 6 tool and 3 client errors recovered, provisional-empty warning heeded. Sandboxed Helium 20/20.
+- [x] Three real read-only Google tasks passed before the last two signal fixes, not on this exact revision. No other real dashboards rerun.
+- [ ] **Next proof**: native T3 MCP use of this revision (unproven).
+- [ ] Then: live CF Access OAuth revocation with a disposable OAuth client (unproven).
+
+No automatic rollout.
 
 ## Limitations
 
-- Single Linux x86-64 container hosts ≤9 concurrent Helium relays sharing one OS user and Xvfb display.
-- Synthetic tests mock `deadbolt`; isolated live vault fill/restart passed; live CF Access OAuth revocation (distinct from app grants) awaits a disposable OAuth client.
-- Unflushed in-memory cookies/`localStorage` at `SIGKILL` may not survive (normal restarts keep them; SIGKILL recovers cleanly).
-- `scripts/file.ts` needs the owner's Access identity: Service Token MCP uses `CF_ACCESS_CLIENT_ID`/`SECRET`; user OAuth needs `CF_ACCESS_JWT` (`cloudflared access token`) or MCP base64 (≤2 MiB).
-- Ephemeral secret redaction is bounded (current page or 60s); frame pauses inspect visible populated secret inputs.
-- Native `alert`/`confirm`/`prompt` dialogs and transfers >2 MiB are unsupported. Shared grants share site storage.
+- Readiness and sign-in verdicts are heuristics. Empty states can be wrong even after 5s; late data with no visible loading signal is undetectable.
+- One Linux x86-64 container, ≤9 Helium relays sharing one OS user and Xvfb display.
+- First in-tab navigation after launch can take ~11s.
+- Cookies/`localStorage` unflushed at SIGKILL may be lost.
+- `scripts/file.ts` needs the owner's Access identity: `CF_ACCESS_CLIENT_ID`/`SECRET` or `CF_ACCESS_JWT`. Transfers ≤2 MiB.
+- Redaction covers the current page or 60s. Screenshots check known secrets for 10m, but not text in images, canvas or closed shadow roots.
+- Dialogs: `prompt()` can only be dismissed. Browse always accepts `beforeunload`. The dashboard cannot show or answer dialogs; hand back to the agent.
 
 ## Use it
 
-Use **+** in the dashboard to create a profile (blank origin for any public HTTPS site, or HTTPS origins to restrict), start profiles (explicit HTTPS URL if unrestricted), manage grants, and take over or hand back tabs.
+In the dashboard, **+** creates a profile (blank origin for any public HTTPS site, or HTTPS origins to restrict). Start, grant, take over and hand back there.
 
 | MCP tool | Behavior |
 | --- | --- |
-| `profiles` | Granted profiles with `sites`, `state`, `resumable`, and busy `guidance` (no sessions, users, or live URLs). |
-| `open` | Start with `url`/`path`, `resume: true` alone (relaunch idle at last verified sanitized path or claim handback), or `resume: true` + `session` (reattach active lease). |
-| `run` | Observe or use latest `revision` to navigate (`path`, `https://`, `back`), manage Helium `tab`s, transfer files, run `secret` fill, or batch ≤8 actions (`click`, `fill`, `type`, `select`, `press`, `scroll`, `upload`). |
-| `close` | Release the browser while keeping profile data and session cookies. |
+| `profiles` | Granted profiles with `sites`, `state`, `resumable` and busy `guidance`. |
+| `open` | `url`/`path`, `resume: true` alone (relaunch idle or claim handback), or with `session` (reattach). |
+| `run` | Observe, or one of `navigate`, `tab`, `download`, `secret`, `dialog`, `screenshot`, or ≤8 `steps` (`click`, `fill`, `type`, `select`, `press`, `scroll`, `upload`). Actions need the latest `revision`. |
+| `close` | Release the browser, keep profile data. |
 
-`select` matches label or value. `tab`: `"list"` (no snapshot), ID, `{ open }`, or `"close"`. `download`: `"list"`, `{ ref }` (metadata only), or `{ name, offset? }` (256 KiB base64 chunk, no snapshot). Disk transfers: `BROWSA_MCP_URL=... node scripts/file.ts upload <session> <file>` then `upload: { ref, file }`, or `download <session> <name> <dest>` after `download: { ref }`. `find` group-matches rows including in `controls` mode; `changes` diffs full pages; `waitFor`/`expect` check full snapshots. `refused`/`uncertain` separate pre-input refusal from uncertain writes; `diagnose: true` returns proxy failure counts.
+`tab`: `"list"`, ID, `{ open }`, `"close"`. `download`: `"list"`, `{ ref }`, `{ name, offset? }`. Disk transfers: `BROWSA_MCP_URL=... node scripts/file.ts upload <session> <file>` then `upload: { ref, file }`, or `download <session> <name> <dest>`. `find` filters rows, `changes` diffs pages, `waitFor`/`expect` check full snapshots. `refused` means nothing was sent; `uncertain` means inspect first.
+
+`screenshot: true` returns the viewport as a JPEG MCP image (≤1 MiB, never stored) and keeps refs. Refused, before and after capture, if any frame shows a filled password/code field, a disclosed code or a recent secret, or if the page, tab or control changed.
+
+A native dialog pauses the page and returns `dialog: { type, message }`. Answer once with `dialog: "accept"` or `"dismiss"` and that `revision`. Never repeat the triggering action. Answer later dialogs separately.
 
 ## Secret fill
 
-Run `node scripts/deadbolt.ts /private/rules.json --watch` on the host. Private JSON rules bind `identity`, `profile`, `item` (`agents` short ID), `origins`, and optional `fields` (`username`, `password`, `otp`). Call `run` with `session`, `revision`, and `secret: { ref, item, field }` one field at a time.
+On the host: `node scripts/deadbolt.ts /private/rules.json --watch`. Private rules bind `identity`, `profile`, `item`, `origins` and optional `fields` (`username`, `password`, `otp`). Then `run` with `secret: { ref, item, field }`, one field at a time.
 
 ## Run
 
-Linux, Node 24.12+, pinned pnpm, Xvfb, xauth, Chromium deps. Run `pnpm install --frozen-lockfile`, `pnpm exec playwright-core install --no-shell chromium`, and `pnpm run check`. Sandboxed Helium checks: `docker compose run --rm --no-deps -v "$PWD/test:/app/test:ro" -v "$PWD/scripts:/app/scripts:ro" browsa xvfb-run -a node --test --test-concurrency=1 test/helium.ts test/helium-workflow.ts`.
+Linux, Node 24.12+, pinned pnpm, Xvfb, xauth, Chromium deps. `pnpm install --frozen-lockfile`, `pnpm exec playwright-core install --no-shell chromium`, `pnpm run check`, `pnpm run bench`. Sandboxed Helium: run the image with `compose.yaml`'s security options, `test` and `scripts` mounted read-only, no data volume: `xvfb-run -a node --test --test-concurrency=1 test/helium{,-page,-popup,-workflow}.ts`.
 
-Configure Cloudflare Access apps for dashboard (7318) and MCP (7317) via `BROWSA_ACCESS` JSON (`team`, `owner`, `dashboard`, `mcp`). Clients use `/mcp` and `/files/{upload,download}`. Idle limits: 10m agent, 30m human/challenge/handback.
+Configure Cloudflare Access apps for dashboard (7318) and MCP (7317) via `BROWSA_ACCESS` JSON (`team`, `owner`, `dashboard`, `mcp`). Idle limits: 10m agent, 30m human/challenge/handback.

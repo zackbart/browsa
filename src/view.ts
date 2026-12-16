@@ -147,6 +147,16 @@ function filterRows(all: Row[], mode: ViewMode, find: string | undefined) {
   return mode === "controls" ? matched.filter(row => row.control) : matched;
 }
 
+const DEFAULT_VIEW_CHARS = 3200;
+const MIN_VIEW_CHARS = 1000;
+const MAX_VIEW_CHARS = 24_000;
+
+function viewLimit(maxChars: number) {
+  return Number.isFinite(maxChars)
+    ? Math.min(MAX_VIEW_CHARS, Math.max(MIN_VIEW_CHARS, Math.floor(maxChars)))
+    : DEFAULT_VIEW_CHARS;
+}
+
 type StoredRow = { id: string | undefined; description: string };
 
 export class View {
@@ -163,7 +173,17 @@ export class View {
     this.#lastOutcome = undefined;
   }
 
-  render(tree: unknown, generation: number, mode: ViewMode, offset: number, find: string | undefined, meta: PageMeta, signals?: SignalContext) {
+  render(
+    tree: unknown,
+    generation: number,
+    mode: ViewMode,
+    offset: number,
+    find: string | undefined,
+    meta: PageMeta,
+    signals?: SignalContext,
+    maxChars = DEFAULT_VIEW_CHARS,
+  ) {
+    const limit = viewLimit(maxChars);
     const all: Row[] = [];
     collect(hoistOverlays(tree as (Node | string)[]), all, { id: 0 }, false, false, false, false);
     const outcome: Outcome = assessPage({ rows: all, url: meta.url, title: meta.title, ...signals });
@@ -190,7 +210,7 @@ export class View {
         const id = `${generation}.${index + 1}`;
         const line = row.ref ? `${id} ${row.description}` : row.description;
         changedLength += line.length + 1;
-        if (changedLength > 3200) {
+        if (changedLength > limit) {
           overflow = true;
           break;
         }
@@ -231,7 +251,7 @@ export class View {
       const id = `${generation}.${index + 1}`;
       const line = row.ref ? `${id} ${row.description}` : row.description;
       length += line.length + 1;
-      if (length > 3200) {
+      if (length > limit) {
         nextOffset = index;
         break;
       }

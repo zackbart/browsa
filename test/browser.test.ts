@@ -6,7 +6,9 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
+import { chromium } from "playwright-core";
 import { fixture, ref } from "./fixture.ts";
+import { pageLoading } from "../src/ready.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -1079,4 +1081,55 @@ test("long-page deltas, group-matched controls+find, select by label/value, and 
     ],
   });
   assert.match(byValue.view ?? "", /Results for tea \(closed\)/);
+});
+
+test("delayed rows are awaited, visible loading blocks absence checks, and maxChars widens one read", async t => {
+  const client = await (await fixture(t)).client();
+  const opened = await client.call("open", { path: "/delayed-orders" });
+  assert.match(opened.view ?? "", /Delayed order 5/);
+  assert.equal(opened.loading, undefined);
+  const { session } = opened;
+
+  const refreshing = await client.call("run", {
+    session, revision: opened.revision,
+    steps: [{ action: "click", ref: ref(opened.view!, "button Refresh") }],
+    expect: { absent: "Delayed order 9" },
+  }, true);
+  assert.equal(refreshing.loading, "loading text");
+  assert.equal(refreshing.completed, 1);
+  assert.equal(refreshing.outcome?.verified, false);
+  assert.match(refreshing.error ?? "", /cannot verify absence while the page is loading/);
+
+  const orders = await client.call("run", { session, revision: refreshing.revision, navigate: "/orders" });
+  assert.ok(orders.nextOffset && orders.view!.length <= 3200);
+  const wide = await client.call("run", { session, maxChars: 24000 });
+  assert.equal(wide.nextOffset, undefined);
+  assert.match(wide.view ?? "", /#1200/);
+  await client.call("run", { session, maxChars: 24001 }, true);
+  await client.call("run", { session, maxChars: 999 }, true);
+});
+
+test("provisional text is recognized by meaning while settled, dense and unrelated text is not", async t => {
+  const browser = await chromium.launch({ headless: false, chromiumSandbox: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const cases: [string, string | undefined, boolean?][] = [
+    ["<p>Checking…</p>", "status text", false],
+    ["<main><h1>Invoices</h1><span>Fetching your invoices...</span></main>", "status text", false],
+    ["<table><tr><td>mail.example.test</td><td>Verifying…</td></tr></table>", "status text", true],
+    ["<nav><ul><li>Home</li></ul></nav><main><h2>No mailboxes yet</h2><button>Connect</button></main>", "empty state may be provisional", true],
+    ["<main><h2>You haven’t added any teammates.</h2></main>", "empty state may be provisional", true],
+    ["<table><tr><th>Order</th></tr><tr><td>No orders found</td></tr></table>", "empty state may be provisional", true],
+    ["<h1>Ready</h1><a href='#'>Checking account…</a><p>Checking account</p>", undefined],
+    ["<main><h1>No signups found</h1><ul><li>Ada</li></ul></main>", undefined],
+    [`<main><h2>No alerts</h2><p>${"Busy dashboard text. ".repeat(40)}</p></main>`, undefined],
+    ["<nav>No notifications</nav><main><h1>Orders</h1><button>No thanks</button><p>No file</p></main>", undefined],
+    ["<main hidden><h2>No projects yet</h2></main><p>Ready</p>", undefined],
+  ];
+  for (const [html, reason, placeholder] of cases) {
+    await page.setContent(html);
+    const loading = await page.evaluate(pageLoading);
+    assert.equal(loading?.reason, reason, html);
+    assert.equal(loading?.placeholder, placeholder, html);
+  }
 });

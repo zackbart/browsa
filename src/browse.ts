@@ -1,13 +1,21 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { ariaTree } from "./aria.ts";
 import type { ResolveSecret, SecretField } from "./credentials.ts";
 import { listDownloads, readDownloadChunk, resolveStagedUpload, snapshotDownloads, waitForNewDownload } from "./files.ts";
 import { allowedUrl, resolveTargetUrl } from "./network.ts";
 import type { Input } from "./profile.ts";
-import type { Relay } from "./relay.ts";
+import type { NativeDialog, Relay, RelayTab } from "./relay.ts";
+import { type Loading, pageLoading } from "./ready.ts";
 import { hasVisibleSecretInput, inspectSecretField, performSecretFill, type SecretCheck, type SecretInput } from "./secret.ts";
+import { type FrameScan, Picture, scanFrame, ScreenshotRefused } from "./screenshot.ts";
 import type { Step, TabCommand, Wait } from "./tab.ts";
 
 export class PreInputError extends Error {}
+export class TabClosedError extends Error {}
+
+const POPUP_TRIGGER_MS = 30_000;
+const POPUP_OPENING_MS = 2500;
+const MAX_FRAMES = 40;
 
 function safeTabTitle(raw: string | undefined) {
   if (!raw) return;
@@ -26,12 +34,22 @@ export class BrowsePage {
   #url: string;
   #sites: ReadonlySet<string> | undefined;
   #knownTabs: Set<number>;
+  #openers = new Map<number, number>();
+  #trigger: { tab: number; at: number } | undefined;
+  #popups: number[] = [];
+  #openingAnnounced = new Set<number>();
+  #tabNews: string[] = [];
+  #moved = false;
+  #paused = false;
+  #listing = 0;
+  #listed = 0;
   onNavigation = () => {};
   notice = "";
   httpStatus: number | undefined;
   challenge: { status: string; recommendation: string } | undefined;
 
-  #outcome(result: { status?: number; challenge?: { status: string; recommendation: string } }) {
+  #outcome(result: { status?: number; challenge?: { status: string; recommendation: string }; dialog?: NativeDialog | null }) {
+    if (result.dialog) this.#paused = true;
     if (result.status !== undefined) this.httpStatus = result.status;
     if (result.challenge) this.challenge = result.challenge;
     if (result.challenge?.status === "blocked") {
@@ -60,8 +78,40 @@ export class BrowsePage {
     if (!result?.tab || !result.url || !allowedUrl(result.url, sites)) throw new Error("Navigation failed");
     const page = new BrowsePage(relay, result.tab, result.url, sites);
     page.#outcome(result);
-    await relay.call("emulate", { tab: result.tab, viewport: { width: 1280, height: 720 } }, 10000, signal);
+    if (!page.#paused) await page.#size(signal);
     return page;
+  }
+
+  async #size(signal?: AbortSignal) {
+    await this.#relay.call("emulate", { tab: this.#tab, viewport: { width: 1280, height: 720 } }, 10000, signal);
+  }
+
+  get paused() { return this.#paused; }
+
+  async dialog(signal?: AbortSignal): Promise<NativeDialog | undefined> {
+    const reply = await this.#relay.call("dialog", { tab: this.#tab, action: "status" }, 3000, signal);
+    const dialog = reply.structuredContent?.dialog ?? undefined;
+    this.#paused = dialog !== undefined;
+    return dialog;
+  }
+
+  async answerDialog(observed: NativeDialog, action: "accept" | "dismiss", signal?: AbortSignal) {
+    const tab = await this.#unchanged(signal);
+    const open = await this.dialog(signal);
+    if (!open || open.type !== observed.type || open.message !== observed.message || open.url !== observed.url) {
+      throw new PreInputError("The observed dialog is no longer open. Observe again.");
+    }
+    if (open.type === "prompt" && action === "accept") {
+      throw new PreInputError("Text prompts can only be dismissed.");
+    }
+    signal?.throwIfAborted();
+    this.#trigger = { tab, at: Date.now() };
+    const { structuredContent: result } = await this.#relay.call("dialog", { tab, action }, 10000, signal);
+    this.#paused = false;
+    if (!result) return;
+    this.#update(result.url ?? this.#url, result.navigated);
+    this.#outcome(result);
+    if (!this.#paused) await this.#size(signal).catch(() => {});
   }
 
   url() { return this.#url; }
@@ -80,25 +130,148 @@ export class BrowsePage {
     if (!allowedUrl(url, this.#sites)) throw new Error("Blocked page");
   }
 
-  async #current(signal?: AbortSignal) {
-    const reply = await this.#relay.call("tabs", { action: "list" }, 10000, signal);
-    const allTabs = reply.structuredContent?.tabs ?? [];
-    const current = allTabs.find(t => t.tab === this.#tab);
-    if (!current) throw new Error("Missing browser tab");
-    this.#update(current.url);
-    const opened: number[] = [];
-    for (const item of allTabs) {
+  #switch(tab: number, url: string) {
+    this.#tab = tab;
+    this.#trigger = undefined;
+    this.#popups = [];
+    this.#moved = true;
+    this.#paused = false;
+    this.#update(url, true);
+  }
+
+  #track(tabs: RelayTab[]) {
+    const open = new Set(tabs.map(item => item.tab));
+    for (const tab of this.#popups.filter(item => !open.has(item))) {
+      this.#tabNews.push(`Popup ${tab} opened and closed.`);
+    }
+    this.#popups = this.#popups.filter(tab => open.has(tab));
+    const trigger = this.#trigger;
+    const recent = trigger?.tab === this.#tab && Date.now() - trigger.at < POPUP_TRIGGER_MS;
+    for (const item of tabs) {
+      if (item.opener !== undefined) this.#openers.set(item.tab, item.opener);
       if (item.tab === this.#tab || this.#knownTabs.has(item.tab)) continue;
-      if (!allowedUrl(item.url, this.#sites)) continue;
+      if (recent && item.opener === this.#tab) this.#popups.push(item.tab);
+      else if (allowedUrl(item.url, this.#sites)) this.#tabNews.push(`New tab ${item.tab} opened. Use tab: ${item.tab} to switch.`);
+      else continue;
       this.#knownTabs.add(item.tab);
-      opened.push(item.tab);
     }
-    if (opened.length && !this.notice) {
-      this.notice = opened.length === 1
-        ? `New tab opened (id ${opened[0]}). Use tab: "list" or tab: ${opened[0]} to switch.`
-        : `${opened.length} new tabs opened. Use tab: "list" to inspect or switch.`;
+  }
+
+  #openOpener(tabs: RelayTab[]) {
+    let tab = this.#openers.get(this.#tab);
+    while (tab !== undefined) {
+      const opener = tabs.find(item => item.tab === tab);
+      if (opener) return opener;
+      tab = this.#openers.get(tab);
     }
+    return;
+  }
+
+  async #refresh(signal?: AbortSignal): Promise<{ tabs: RelayTab[]; current: RelayTab }> {
+    const turn = ++this.#listing;
+    const tab = this.#tab;
+    const reply = await this.#relay.call("tabs", { action: "list" }, 10000, signal);
+    if (turn < this.#listed || tab !== this.#tab) return this.#refresh(signal);
+    this.#listed = turn;
+    const tabs = reply.structuredContent?.tabs ?? [];
+    this.#track(tabs);
+    const current = tabs.find(item => item.tab === this.#tab);
+    if (current) return { tabs, current };
+    const opener = this.#openOpener(tabs);
+    if (!opener) throw new TabClosedError('The current tab closed and has no open opener. Use tab: "list" to choose another.');
+    this.#tabNews.push(`Popup ${this.#tab} closed. Returned to its opener, tab ${opener.tab}.`);
+    this.#switch(opener.tab, opener.url);
+    return { tabs, current: opener };
+  }
+
+  async #current(signal?: AbortSignal) {
+    const { current } = await this.#refresh(signal);
+    this.#update(current.url);
     return current;
+  }
+
+  async #unchanged(signal?: AbortSignal) {
+    const tab = this.#tab;
+    const url = this.#url;
+    await this.#current(signal).catch(error => {
+      if (signal?.aborted) throw error;
+      throw new PreInputError("The current tab is unavailable. List tabs before continuing.");
+    });
+    if (this.#tab !== tab) throw new PreInputError("The popup closed before input. Observe its opener again.");
+    if (this.#url !== url) throw new PreInputError("Page changed before input. Observe again.");
+    return tab;
+  }
+
+  async #beforeInput(signal?: AbortSignal) {
+    const tab = await this.#unchanged(signal);
+    if (this.#popups.some(item => !this.#openingAnnounced.has(item))) {
+      throw new PreInputError("A popup opened before input. Observe again.");
+    }
+    await this.#refuseWhilePaused(signal);
+    return tab;
+  }
+
+  async #refuseWhilePaused(signal?: AbortSignal) {
+    const open = await this.dialog(signal).catch(error => {
+      if (signal?.aborted) throw error;
+      throw new PreInputError("The current tab is unavailable. Observe again.");
+    });
+    if (open) throw new PreInputError("A dialog is open. Nothing was sent. Answer it with the returned revision.");
+  }
+
+  get interrupted() {
+    return Boolean(this.notice || this.#moved || this.#paused || this.#popups.some(item => !this.#openingAnnounced.has(item)));
+  }
+
+  get news() {
+    return this.#tabNews.join(" ");
+  }
+
+  clearNews() {
+    this.#tabNews = [];
+    this.#moved = false;
+  }
+
+  async follow(signal?: AbortSignal) {
+    const deadline = Date.now() + POPUP_OPENING_MS;
+    while (true) {
+      const { tabs } = await this.#refresh(signal);
+      const popups = tabs.filter(item => this.#popups.includes(item.tab));
+      const ready = popups.filter(item => allowedUrl(item.url, this.#sites));
+      const opening = popups.filter(item => !ready.includes(item) && !this.#openingAnnounced.has(item.tab));
+      if (opening.length && Date.now() < deadline) {
+        await delay(100, undefined, signal ? { signal } : {});
+        continue;
+      }
+      for (const { tab } of opening) {
+        this.#openingAnnounced.add(tab);
+        this.#tabNews.push(`Popup ${tab} is still blank or outside trusted sites. Observe again to follow it once it loads.`);
+      }
+      const [popup] = ready;
+      if (!popup) return;
+      if (ready.length > 1) {
+        this.#tabNews.push(`${ready.length} popups opened (${ready.map(item => item.tab).join(", ")}). Choose one with tab: <id>.`);
+        this.#popups = this.#popups.filter(tab => !ready.some(item => item.tab === tab));
+        return;
+      }
+      this.#tabNews.push(`Popup opened. Now on tab ${popup.tab}, opened from tab ${this.#tab}.`);
+      this.#switch(popup.tab, popup.url);
+      return;
+    }
+  }
+
+  async loading(signal?: AbortSignal): Promise<Loading | undefined> {
+    const reply = await this.#relay.call("eval", {
+      tab: this.#tab,
+      expression: `({ loading: (${pageLoading.toString()})(), status: performance.getEntriesByType("navigation")[0]?.responseStatus })`,
+      timeout: 2000,
+    }, 3000, signal);
+    const value = reply.structuredContent?.value as { loading?: Loading; status?: number } | undefined;
+    if (value?.status && value.status !== this.httpStatus) {
+      if (this.httpStatus && this.httpStatus >= 400 && !this.challenge) this.notice = "";
+      this.#outcome({ status: value.status, ...(this.challenge ? { challenge: this.challenge } : {}) });
+    }
+    return value?.loading;
   }
 
   async #tabs(signal?: AbortSignal) {
@@ -107,6 +280,11 @@ export class BrowsePage {
   }
 
   async tabs(command: TabCommand, origin: string, signal?: AbortSignal) {
+    const previous = this.#tab;
+    const lost = await this.#refresh(signal).then(() => false, error => {
+      if (signal?.aborted) throw error;
+      return true;
+    });
     let tabs = await this.#tabs(signal);
     if (command !== "list") {
       if (typeof command === "object") {
@@ -114,25 +292,27 @@ export class BrowsePage {
         const url = resolveTargetUrl(command.open, base, this.#sites);
         if (!url || tabs.length >= 12) throw new PreInputError("Tab refused");
         const page = await BrowsePage.open(this.#relay, url.href, this.#sites, signal);
-        this.#tab = page.#tab;
         this.#knownTabs.add(page.#tab);
-        this.#update(page.url(), true);
+        this.#switch(page.#tab, page.url());
         this.httpStatus = page.httpStatus;
         this.challenge = page.challenge;
         this.notice = page.notice;
       } else {
-        const selected = tabs.find(t => command === "close" ? t.tab !== this.#tab : t.tab === command);
+        if (command === "close" && (lost || this.#tab !== previous)) {
+          throw new PreInputError("The current tab already closed.");
+        }
+        const selected = command === "close"
+          ? this.#openOpener(tabs) ?? tabs.find(t => t.tab !== this.#tab)
+          : tabs.find(t => t.tab === command);
         if (!selected) throw new PreInputError("No matching tab");
         if (command === "close") {
           this.#knownTabs.delete(this.#tab);
           await this.#relay.call("tabs", { action: "close", tab: this.#tab }, 10000, signal);
         }
-        this.#tab = selected.tab;
-        this.#update(selected.url, true);
+        this.#switch(selected.tab, selected.url);
       }
       tabs = await this.#tabs(signal);
     }
-    for (const t of tabs) this.#knownTabs.add(t.tab);
     return tabs.map(t => {
       const url = new URL(t.url);
       const title = safeTabTitle(t.title);
@@ -140,6 +320,7 @@ export class BrowsePage {
         id: t.tab,
         url: (url.origin + url.pathname).slice(0, 500),
         ...(title ? { title } : {}),
+        ...(t.opener === undefined ? {} : { opener: t.opener }),
         current: t.tab === this.#tab,
       };
     });
@@ -154,19 +335,21 @@ export class BrowsePage {
   }
 
   async clickDownload(ref: string, signal: AbortSignal) {
-    const previous = this.#url;
-    await this.#current(signal);
-    if (this.#url !== previous) throw new PreInputError("Page changed before input. Observe again.");
+    const tab = await this.#beforeInput(signal);
     const before = await snapshotDownloads(this.#relay.downloads);
-    await this.#relay.call("click", { tab: this.#tab, ref, timeout: 3000 }, 10000, signal);
+    const { structuredContent: result } = await this.#relay.call("click", { tab, ref, timeout: 3000 }, 10000, signal);
+    if (result?.dialog) {
+      this.#paused = true;
+      return;
+    }
     return waitForNewDownload(this.#relay.downloads, before, signal);
   }
 
   async capture(signal?: AbortSignal) {
     const before = await this.#current(signal);
     const result = await this.#relay.call("snapshot", { tab: this.#tab, mode: "aria", depth: 16, timeout: 5000 }, 10000, signal);
-    const { url, title } = await this.#current(signal);
-    if (before.url !== url) throw new Error("Page changed");
+    const { tab, url, title } = await this.#current(signal);
+    if (before.tab !== tab || before.url !== url) throw new Error("Page changed");
     const text = result.content.find(part => part.type === "text")?.text;
     if (text === undefined) throw new Error("Snapshot failed");
     return { tree: ariaTree(text), title, truncated: text.includes("- ... truncated:") };
@@ -174,10 +357,18 @@ export class BrowsePage {
 
   async navigate(url: string, signal?: AbortSignal) {
     if (url !== "back" && !allowedUrl(url, this.#sites)) throw new Error("Outside profile");
+    const tab = this.#tab;
+    const lost = await this.#refresh(signal).then(() => false, error => {
+      if (signal?.aborted) throw error;
+      return true;
+    });
+    if (lost || this.#tab !== tab) throw new PreInputError("The current tab closed before navigation. Observe again.");
+    await this.#refuseWhilePaused(signal);
     const target = url === "back" ? { action: "back" } : { url };
     const reply = await this.#relay.call("navigate", {
-      tab: this.#tab, ...target, waitUntil: "domcontentloaded", timeout: 15000,
+      tab, ...target, waitUntil: "domcontentloaded", timeout: 15000,
     }, 19000, signal);
+    this.#trigger = undefined;
     if (reply.structuredContent?.url) this.#update(reply.structuredContent.url);
     else await this.#current(signal);
     this.notice = "";
@@ -196,16 +387,22 @@ export class BrowsePage {
     signal: AbortSignal,
     onBeforeFill?: (secret: string, url: string) => void,
   ) {
-    const previous = this.#url;
-    await this.#current(signal);
-    if (this.#url !== previous) return { ok: false as const, reason: "page_changed" };
+    const tab = await this.#beforeInput(signal).catch(error => {
+      if (error instanceof PreInputError) return;
+      throw error;
+    });
+    if (tab === undefined) return { ok: false as const, reason: "page_changed" };
     return performSecretFill({
       allowLoopback: false,
       sites: this.#sites,
-      currentUrl: async () => (await this.#current(signal)).url,
+      currentUrl: async () => {
+        const current = await this.#current(signal);
+        if (current.tab !== tab) throw new Error("Tab closed");
+        return current.url;
+      },
       inspect: async (ref, expectedOrigin, field: SecretField, allowLoopback) => {
         const reply = await this.#relay.call("eval", {
-          tab: this.#tab,
+          tab,
           ref,
           expression: inspectSecretField.toString(),
           arg: { expectedOrigin, field, allowLoopback },
@@ -217,7 +414,7 @@ export class BrowsePage {
       },
       fill: async (ref, value) => {
         const { structuredContent: result } = await this.#relay.call("fill", {
-          tab: this.#tab, ref, value, timeout: 3000,
+          tab, ref, value, timeout: 3000,
         }, 10000, signal);
         if (result) this.#update(result.url ?? this.#url, result.navigated);
         if (result) this.#outcome(result);
@@ -226,6 +423,7 @@ export class BrowsePage {
   }
 
   async hasVisibleSecret() {
+    await this.#current();
     const reply = await this.#relay.call("eval", {
       tab: this.#tab,
       expression: `(${hasVisibleSecretInput.toString()})()`,
@@ -235,9 +433,7 @@ export class BrowsePage {
   }
 
   async act(step: Step, ref?: string, signal?: AbortSignal) {
-    const previous = this.#url;
-    await this.#current(signal);
-    if (this.#url !== previous) throw new PreInputError("Page changed before input. Observe again.");
+    const tab = await this.#beforeInput(signal);
     let input: Record<string, unknown>;
     if (step.action === "upload") {
       if ("file" in step) {
@@ -264,25 +460,81 @@ export class BrowsePage {
     } else {
       input = {};
     }
+    if (step.action !== "scroll") this.#trigger = { tab, at: Date.now() };
     const { structuredContent: result } = await this.#relay.call(step.action, {
-      tab: this.#tab, ...(ref ? { ref } : {}), timeout: 5000, ...input,
+      tab, ...(ref ? { ref } : {}), timeout: 5000, ...input,
     }, 16000, signal);
     if (result?.pending) {
-      await this.#relay.call("wait_for", { tab: this.#tab, load: "domcontentloaded", timeout: 8000 }, 10000, signal).catch(() => {});
+      await this.#relay.call("wait_for", { tab, load: "domcontentloaded", timeout: 8000 }, 10000, signal).catch(() => {});
       await this.#current(signal);
     } else if (result) {
       this.#update(result.url ?? this.#url, result.navigated);
     }
     if (result) this.#outcome(result);
+    if (result?.newTabs?.length) await this.#current(signal);
   }
 
   async wait({ text, exact = true, state, timeoutMs = 5000 }: Wait, signal?: AbortSignal) {
     const condition = state === "hidden" ? { textGone: text } : { text };
-    await this.#relay.call("wait_for", { tab: this.#tab, ...condition, exact, timeout: timeoutMs }, timeoutMs + 2500, signal);
+    const deadline = Date.now() + timeoutMs;
+    while (true) {
+      await this.follow(signal);
+      const timeout = Math.min(1000, Math.max(100, deadline - Date.now()));
+      try {
+        await this.#relay.call("wait_for", { tab: this.#tab, ...condition, exact, timeout }, timeout + 2500, signal);
+        return;
+      } catch (error) {
+        if (signal?.aborted || Date.now() >= deadline || await this.dialog(signal).catch(() => undefined)) throw error;
+        await delay(100, undefined, signal ? { signal } : {});
+      }
+    }
+  }
+
+  async #scan(prefix: string, budget: { left: number }, signal?: AbortSignal): Promise<FrameScan[]> {
+    if (--budget.left < 0) throw new ScreenshotRefused("Screenshot refused. This page has too many frames to check for secrets.");
+    const reply = await this.#relay.call("eval", {
+      tab: this.#tab, selector: `${prefix}:root`, expression: scanFrame.toString(), timeout: 3000,
+    }, 4000, signal);
+    const scan = reply.structuredContent?.value as FrameScan | undefined;
+    if (!scan) throw new Error("Page could not be checked");
+    const children = await Promise.all(Array.from({ length: scan.frames }, async (_, index) => {
+      const frame = `${prefix}iframe >> nth=${index}`;
+      try {
+        return await this.#scan(`${frame} >> frame >> `, budget, signal);
+      } catch (error) {
+        if (signal?.aborted || error instanceof ScreenshotRefused) throw error;
+        const shown = await this.#relay.call("eval", {
+          tab: this.#tab, selector: frame, timeout: 2000,
+          expression: "element => element.checkVisibility() && element.offsetWidth > 1 && element.offsetHeight > 1",
+        }, 3000, signal);
+        if (shown.structuredContent?.value !== false) throw new ScreenshotRefused("Screenshot refused. A frame could not be checked for secrets.");
+        return [];
+      }
+    }));
+    return [scan, ...children.flat()];
+  }
+
+  async scan(signal?: AbortSignal) {
+    await this.#current(signal);
+    if (await this.dialog(signal)) throw new ScreenshotRefused("Screenshot refused. A dialog is open. Observe and answer it first.");
+    const scans = await this.#scan("", { left: MAX_FRAMES }, signal).catch(async error => {
+      await this.#current(signal);
+      throw error;
+    });
+    await this.#current(signal);
+    return scans;
+  }
+
+  async screenshot(signal?: AbortSignal) {
+    const result = await this.#relay.call("screenshot", { tab: this.#tab, format: "jpeg", quality: 72 }, 10000, signal);
+    const image = result.content.find(part => part.type === "image" && part.mimeType === "image/jpeg");
+    if (!image?.data) throw new Error("Screenshot failed");
+    return new Picture(image.data);
   }
 
   async frame() {
     await this.#current();
+    if (await this.dialog()) throw new Error("Dialog open");
     const result = await this.#relay.call("screenshot", { tab: this.#tab, format: "jpeg", quality: 72 });
     const picture = result.content.find(c => c.type === "image" && c.mimeType === "image/jpeg");
     if (!picture?.data) throw new Error("Frame unavailable");
@@ -291,8 +543,9 @@ export class BrowsePage {
   }
 
   async input(event: Input) {
-    await this.#current();
     const tab = this.#tab;
+    await this.#current();
+    if (this.#tab !== tab) throw new Error("The popup closed before input.");
     switch (event.type) {
       case "click": await this.#relay.call("click", { tab, x: event.x, y: event.y }); break;
       case "scroll": await this.#relay.call("scroll", { tab, deltaY: event.dy }); break;

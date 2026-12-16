@@ -52,7 +52,11 @@ async function configureDownloads(profileDir: string, downloadsDir: string) {
 }
 
 type Tool = "status" | "tabs" | "navigate" | "emulate" | "snapshot" | "screenshot" |
-  "eval" | "upload" | "click" | "fill" | "press" | "select" | "type" | "scroll" | "wait_for";
+  "eval" | "dialog" | "upload" | "click" | "fill" | "press" | "select" | "type" | "scroll" | "wait_for";
+
+export type NativeDialog = { type: string; message: string; url?: string };
+
+export type RelayTab = { tab: number; url: string; title: string; opener?: number };
 
 type Reply = {
   structuredContent?: {
@@ -60,10 +64,12 @@ type Reply = {
     connected?: boolean;
     relay?: { pid: number };
     tab?: number;
-    tabs?: { tab: number; url: string; title: string }[];
+    tabs?: RelayTab[];
+    newTabs?: { tab: number }[];
     url?: string;
     pending?: string;
     navigated?: boolean;
+    dialog?: NativeDialog | null;
     status?: number;
     challenge?: { status: string; recommendation: string };
   };

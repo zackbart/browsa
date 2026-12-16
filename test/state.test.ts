@@ -368,3 +368,174 @@ test("long-page changes produce compact deltas with stable refs, truncation hone
   assert.doesNotMatch(controlsFound.view, /cell #1187/);
   assert.equal(controlsFound.total, 2);
 });
+
+const outcomeOf = (path: string, title: string, tree: (Node | string)[], signals?: Parameters<View["render"]>[6]) =>
+  new View().render(tree, 1, "full", 0, undefined, { url: "https://example.test" + path, title }, signals).outcome;
+
+test("auth-like routes, links and copy never imply a signed-out page", () => {
+  const cases: [string, string, (Node | string)[], string?][] = [
+    ["/auth/audience", "Audience – Auth Platform", [
+      { role: "heading", name: "Audience" },
+      { role: "paragraph", text: "Test users must sign in again after 7 days. Authentication required for all users." },
+      { role: "button", name: "Add users" },
+    ], "/apis/credentials/consent"],
+    ["/project/1/boards", "Sign In Funnel - Analytics", [
+      { role: "navigation", children: [
+        { role: "link", name: "Sign In" },
+        { role: "link", name: "Sign In Funnel" },
+        { role: "link", name: "Sign Out Funnel" },
+        { role: "button", name: "Log in" },
+      ] },
+      { role: "heading", name: "Sign In Funnel" },
+      { role: "link", name: "Login conversion" },
+      { role: "textbox", name: "Search boards" },
+    ]],
+    ["/auth/users", "Users", [
+      { role: "heading", name: "Create user" },
+      { role: "textbox", name: "Email" },
+      { role: "textbox", name: "Password" },
+      { role: "button", name: "Create user" },
+    ]],
+    ["/settings", "Settings", [
+      { role: "textbox", name: "Current password" },
+      { role: "textbox", name: "New password" },
+      { role: "switch", name: "Login required" },
+      { role: "text", text: "Session expired errors" },
+    ]],
+    ["/login", "Loading", []],
+  ];
+  for (const [path, title, tree, requestedPath] of cases) {
+    const outcome = outcomeOf(path, title, tree, { requestedPath });
+    assert.equal(outcome?.state, "uncertain", path + JSON.stringify(outcome));
+    assert.equal(outcome?.redirectedFrom, undefined);
+    assert.equal(outcomeOf(path, title, tree, { expect: { signedIn: true } })?.verified, false);
+    assert.equal(outcomeOf(path, title, tree, { expect: { signedIn: false } })?.verified, false);
+    const signedIn = outcomeOf(path, title, [...tree, { role: "button", name: "Sign out" }], { requestedPath });
+    assert.equal(signedIn?.state, "signed_in", path);
+  }
+  assert.equal(reusablePath("/auth/audience"), false);
+  assert.equal(outcomeOf("/", "", [], { expect: { absent: "error" } })?.verified, false);
+});
+
+test("login forms, login redirects, expiry and challenges keep their verdicts", () => {
+  const email: Node = { role: "textbox", name: "Email or phone" };
+  const password: Node = { role: "textbox", name: "Password" };
+  const next: Node = { role: "button", name: "Next" };
+  const forms: [string, string, (Node | string)[]][] = [
+    ["/", "Acme", [password, { role: "button", name: "Sign in" }]],
+    ["/", "Acme", [{ role: "table", children: [{ role: "row", children: [password, { role: "button", name: "Login" }] }] }]],
+    ["/login", "Acme", [{ role: "heading", name: "Welcome back" }, password, next]],
+    ["/v3/signin/identifier", "Sign in - Accounts", [email, next]],
+    ["/auth/start", "Acme", [{ role: "heading", name: "Log in to Acme" }, { role: "link", name: "Continue with Google" }]],
+    ["/", "Acme", [{ role: "dialog", name: "Log in", children: [{ role: "textbox", name: "Email" }] }]],
+  ];
+  for (const [path, title, tree] of forms) {
+    assert.equal(outcomeOf(path, title, tree)?.state, "signed_out", path + title);
+    assert.equal(outcomeOf(path, title, tree, { expect: { signedIn: false } })?.verified, true);
+  }
+  const redirected = outcomeOf("/auth/start", "Sign in to Acme", [next], { requestedPath: "/boards" });
+  assert.equal(redirected?.state, "expired");
+  assert.equal(redirected?.redirectedFrom, "/boards");
+
+  const signOut: Node = { role: "button", name: "Sign out" };
+  for (const message of ["Your session has expired due to inactivity.", "You’ve been signed out.", "For your security, your session timed out."]) {
+    assert.equal(outcomeOf("/app", "App", [{ role: "paragraph", text: message }])?.state, "expired", message);
+    assert.equal(outcomeOf("/app", "App", [signOut, { role: "paragraph", text: message }])?.state, "uncertain", message);
+    assert.equal(outcomeOf("/app", "App", [signOut, { role: "alert", text: message }])?.state, "expired", message);
+  }
+  assert.equal(outcomeOf("/app", "App", [{ role: "alert", text: "Please sign in to continue" }])?.state, "expired");
+  assert.equal(outcomeOf("/auth/audience", "Audience", [signOut], { httpStatus: 401 })?.state, "expired");
+  assert.equal(outcomeOf("/login", "Sign in", [{ role: "textbox", name: "Verification code" }])?.state, "challenge");
+});
+
+test("maxChars reads a long sidebar and board in one bounded call without changing the compact default", () => {
+  const meta = { url: "https://example.test/boards", title: "Boards" };
+  const board = (count: number, status = "Ready"): Node[] => [
+    { role: "navigation", children: Array.from({ length: count }, (_, i) => ({ role: "link", name: `Saved board ${i}`, ref: `n${i}` })) },
+    { role: "main", children: [
+      { role: "heading", name: "Weekly board", ref: "h" },
+      { role: "text", text: status },
+      { role: "button", name: "Edit board", ref: "edit" },
+    ] },
+  ];
+  const refFor = (view: string, name: string) => view.split("\n").find(line => line.endsWith(name))?.split(" ")[0] ?? "";
+
+  const compact = new View().render(board(180), 1, "full", 0, undefined, meta);
+  assert.deepEqual(new View().render(board(180), 1, "full", 0, undefined, meta, undefined, 3200), compact);
+  assert.deepEqual(new View().render(board(180), 1, "full", 0, undefined, meta, undefined, Number.NaN), compact);
+  assert.ok(compact.view.length <= 3200 && compact.nextOffset);
+  assert.doesNotMatch(compact.view, /Edit board/);
+
+  const view = new View();
+  const long = view.render(board(180), 1, "full", 0, undefined, meta, undefined, 12_000);
+  assert.equal(long.nextOffset, undefined);
+  assert.ok(long.view.split("\n").length > 180);
+  const edit = refFor(long.view, "button Edit board");
+  assert.equal(view.refs.get(edit), "edit");
+
+  const delta = view.render(board(180, "Saved"), 2, "changes", 0, undefined, meta);
+  assert.equal(delta.mode, "changes");
+  assert.equal(delta.view, "text Saved");
+  assert.equal(view.refs.get(edit), "edit");
+
+  for (const [requested, limit] of [[1, 1000], [1500.9, 1500], [1e9, 24_000]] as const) {
+    const paged = new View();
+    const lines: string[] = [];
+    let offset: number | undefined = 0;
+    while (offset !== undefined) {
+      const page = paged.render(board(1500), 1, "full", offset, undefined, meta, undefined, requested);
+      assert.ok(page.view.length <= limit && page.view.length > limit - 100 || page.nextOffset === undefined);
+      lines.push(...page.view.split("\n"));
+      assert.ok(page.nextOffset === undefined || page.nextOffset > offset);
+      offset = page.nextOffset;
+    }
+    assert.equal(lines.length, 1503);
+    assert.equal(paged.refs.get(refFor(lines.join("\n"), "button Edit board")), "edit");
+  }
+
+  const rewrite = (prefix: string): Node[] =>
+    Array.from({ length: 150 }, (_, i) => ({ role: "button", name: `${prefix} item ${i}`, ref: `b${i}` }));
+  const small = new View();
+  small.render(rewrite("Old"), 1, "full", 0, undefined, meta);
+  const overflow = small.render(rewrite("New"), 2, "changes", 0, undefined, meta);
+  assert.equal(overflow.mode, "full");
+  assert.ok(overflow.nextOffset);
+  const large = new View();
+  large.render(rewrite("Old"), 1, "full", 0, undefined, meta, undefined, 8000);
+  const rewritten = large.render(rewrite("New"), 2, "changes", 0, undefined, meta, undefined, 8000);
+  assert.equal(rewritten.mode, "changes");
+  assert.equal(large.refs.get(refFor(rewritten.view, "New item 149")), "b149");
+});
+
+test("multi-step sign-in wording needs a requirement or an instruction before it is a challenge", () => {
+  const settings: [string, string, (Node | string)[]][] = [
+    ["/auth/audience", "Audience", [
+      { role: "paragraph", text: "Users outside this audience cannot sign in. Two-step verification is managed per user." },
+      { role: "button", name: "Add users" },
+    ]],
+    ["/admin/security", "Two-step verification", [
+      { role: "heading", name: "Two-step verification" },
+      { role: "paragraph", text: "Two-factor authentication required for all members. Members enter a code when they sign in." },
+    ]],
+    ["/admin/policy", "Policy", [{ role: "text", text: "Multi-factor verification: off" }, { role: "switch", name: "Multi-factor authentication" }]],
+  ];
+  for (const [path, title, tree] of settings) {
+    const outcome = outcomeOf(path, title, tree, { expect: { path } });
+    assert.equal(outcome?.state, "uncertain", JSON.stringify(outcome));
+    assert.equal(outcome?.verified, true);
+    assert.equal(outcomeOf(path, title, [...tree, { role: "textbox", name: "One-time code" }])?.state, "challenge");
+    assert.equal(outcomeOf(path, title, [...tree, { role: "dialog", name: "Verify you are human" }])?.state, "challenge");
+    assert.equal(outcomeOf(path, title, [...tree, { role: "alert", text: "Your session has expired." }])?.state, "expired");
+  }
+  const prompts: [string, string, (Node | string)[]][] = [
+    ["/session", "Acme", [{ role: "heading", name: "Two-step verification" }, { role: "paragraph", text: "Check your phone. Tap Yes on the prompt." }]],
+    ["/session", "Two-factor verification", [{ role: "text", text: "We sent a code to your email." }]],
+    ["/session", "Acme", [{ role: "heading", name: "Multi-factor authentication" }, { role: "text", text: "Enter the 6-digit code from your app." }]],
+    ["/session", "Acme", [{ role: "dialog", name: "Two-factor authentication required to continue" }]],
+    ["/login", "Acme", [{ role: "heading", name: "2-Step Verification" }, { role: "button", name: "Try another way" }]],
+    ["/verify", "Acme", [{ role: "heading", name: "Two-step verification" }]],
+  ];
+  for (const [path, title, tree] of prompts) {
+    assert.equal(outcomeOf(path, title, tree, { expect: { path } })?.state, "challenge", JSON.stringify(tree));
+  }
+});

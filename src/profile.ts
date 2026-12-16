@@ -29,6 +29,7 @@ type ViewOptions = {
   mode?: ViewMode | undefined;
   find?: string | undefined;
   expect?: Expect | undefined;
+  maxChars?: number | undefined;
 };
 
 const playground = fileURLToPath(new URL("./playground.html", import.meta.url));
@@ -44,12 +45,12 @@ export const inputEvent = z.discriminatedUnion("type", [
 export type Input = z.infer<typeof inputEvent>;
 
 async function initialView(tab: Tab, signal: AbortSignal, view?: ViewOptions, requestedPath?: string) {
-  const check = { requestedPath, expect: view?.expect };
+  const check = { requestedPath, expect: view?.expect, maxChars: view?.maxChars };
   for (const ms of [150, 500]) {
     signal.throwIfAborted();
     try {
       const result = await tab.observe(view?.mode, 0, view?.find, signal, check);
-      if (result.outcome?.verified !== false || result.outcome.state !== "uncertain") return result;
+      if ("dialog" in result || result.outcome?.verified !== false || result.outcome.state !== "uncertain") return result;
     } catch (error) {
       if (!tab.trusted || tab.page.isClosed()) throw error;
     }
@@ -326,6 +327,7 @@ export class Profile {
             ...(view?.mode ? { mode: view.mode } : {}),
             ...(view?.find ? { find: view.find } : {}),
             ...(view?.expect ? { expect: view.expect } : {}),
+            ...(view?.maxChars ? { maxChars: view.maxChars } : {}),
           }, signal);
           return { ...result, recovered: "live" as const };
         });
@@ -346,6 +348,7 @@ export class Profile {
           ...(view?.mode ? { mode: view.mode } : {}),
           ...(view?.find ? { find: view.find } : {}),
           ...(view?.expect ? { expect: view.expect } : {}),
+          ...(view?.maxChars ? { maxChars: view.maxChars } : {}),
         }, signal);
         return { ...result, recovered: "live" as const };
       });

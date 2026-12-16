@@ -1,0 +1,66 @@
+import type { Node } from "./view.ts";
+
+export type Loading = { reason: string; placeholder: boolean; text?: string };
+
+export function pageLoading(): Loading | undefined {
+  const visible = (element: Element | null) => Boolean(element?.checkVisibility({ opacityProperty: true, visibilityProperty: true }));
+  const media = "img, svg, canvas, video, iframe, input, select, textarea, button, a";
+  const blank = (element: Element) => !(element as HTMLElement).innerText.trim() && !element.querySelector(media);
+
+  if ([...document.querySelectorAll('[aria-busy="true"]')].some(visible)) {
+    return { reason: "busy region", placeholder: false };
+  }
+  if ([...document.querySelectorAll('progress:not([value]), [role="progressbar"]:not([aria-valuenow]):not(progress)')].some(visible)) {
+    return { reason: "progress indicator", placeholder: false };
+  }
+  if (!document.body) return;
+  const text = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  const loadingText = /^(?:loading|please wait)(?:\s[^.…]{1,40})?\s*(?:\.{3}|…)$|^(?:loading|please wait)[.!]?$/i;
+  const statusText = /^(?:still )?(?:checking|connecting|fetching|gathering|getting|initiali[sz]ing|looking up|one moment|preparing|processing|refreshing|retrieving|searching|setting up|starting|synchroni[sz]ing|syncing|updating|verifying|working on it)(?:\s[^.…]{1,40})?\s*(?:\.{3}|…)$/i;
+  const emptyText = /^(?:(?:there(?:['’]s| is| are) |you(?:['’]ve| have) )?(?:currently )?(?:no|nothing)\b.*(?:yet|found|available|here|data|activity|history|to (?:show|display|see)|s)|you (?:do not|don['’]t|have not|haven['’]t)\b.*\b(?:any|yet)\b.*|.{1,40} (?:is|are) empty)$/i;
+  const outside = "nav, header, footer, aside, [role=navigation], [role=banner], [role=contentinfo], [role=complementary]";
+  const records = "td, li, article, [role=cell], [role=gridcell], [role=listitem], [role=article]";
+  const sparse = (element: Element) => {
+    const region = element.closest<HTMLElement>("main, [role=main], [role=dialog], dialog") ?? document.body;
+    const skipped = [...region.querySelectorAll<HTMLElement>(outside)].filter(item => {
+      const outer = item.parentElement?.closest(outside);
+      return !outer || !region.contains(outer);
+    });
+    return region.innerText.length - skipped.reduce((sum, item) => sum + item.innerText.length, 0) < 600 &&
+      [...region.querySelectorAll(records)].every(item => item.contains(element) || item.closest(outside) || blank(item));
+  };
+  let provisional: Loading | undefined;
+  while (text.nextNode()) {
+    const value = (text.currentNode.nodeValue ?? "").trim();
+    const parent = text.currentNode.parentElement;
+    if (!value || value.length > 120 || !parent) continue;
+    if (value.length < 80 && loadingText.test(value) && visible(parent)) return { reason: "loading text", placeholder: false };
+    if (statusText.test(value) && !parent.closest("a, h1, h2, h3, h4, h5, h6, [role=heading]") && visible(parent)) {
+      if (!parent.closest(records)) return { reason: "status text", placeholder: false };
+      provisional ??= { reason: "status text", placeholder: true };
+    } else if (!provisional && emptyText.test(value.split(/[.!]/)[0]!) &&
+      !parent.closest("a, button, label, option, [role=button], " + outside) && visible(parent) && sparse(parent)) {
+      provisional = { reason: "empty state may be provisional", placeholder: true, text: value };
+    }
+  }
+  for (const table of document.querySelectorAll("table, [role=table], [role=grid]")) {
+    if (!visible(table) || !table.querySelector("th, [role=columnheader]")) continue;
+    const rows = [...table.querySelectorAll("tr, [role=row]")]
+      .filter(row => row.querySelector("td, th[scope=row], [role=cell], [role=gridcell], [role=rowheader]"));
+    if (rows.every(blank)) return { reason: "table without rows", placeholder: true };
+  }
+  for (const main of document.querySelectorAll("main, [role=main]")) {
+    if (visible(main) && blank(main) && ![...main.querySelectorAll("*")].some(item => item.tagName.includes("-"))) {
+      return { reason: "empty main region", placeholder: true };
+    }
+  }
+  return provisional;
+}
+
+const structural = new Set(["generic", "main", "iframe", "document"]);
+
+export function blankTree(nodes: readonly (Node | string)[]): boolean {
+  return nodes.every(node => typeof node === "string"
+    ? !node.trim()
+    : structural.has(node.role) && !node.name?.trim() && !node.text?.trim() && blankTree(node.children ?? []));
+}

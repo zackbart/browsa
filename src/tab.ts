@@ -1,8 +1,9 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import type { Page } from "playwright-core";
 import { z } from "zod";
-import { BrowsePage, PreInputError } from "./browse.ts";
+import { BrowsePage, PreInputError, TabClosedError } from "./browse.ts";
 import type { ResolveSecret } from "./credentials.ts";
 import {
   listDownloads, MAX_FILE_BYTES, MAX_UPLOAD_BASE64, readDownloadChunk,
@@ -10,12 +11,22 @@ import {
   type DownloadChunk, type DownloadEntry,
 } from "./files.ts";
 import { allowedUrl, resolveTargetUrl } from "./network.ts";
+import { blankTree, type Loading, pageLoading } from "./ready.ts";
+import type { NativeDialog } from "./relay.ts";
+import { type FrameScan, MAX_SCREENSHOT_BYTES, Picture, refuseSensitive, scanFrame, ScreenshotRefused } from "./screenshot.ts";
 import { hasVisibleSecretInput, inspectSecretField, performSecretFill, secretInput, SecretRedactor, type SecretCheck } from "./secret.ts";
-import { type Expect, expectSpec, sanitizeResumeTarget, verificationError } from "./state.ts";
-import { type SignalContext, View, type ViewMode } from "./view.ts";
+import { type Expect, expectSpec, type Outcome, sanitizeResumeTarget, verificationError } from "./state.ts";
+import { type Node, type SignalContext, View, type ViewMode } from "./view.ts";
 
 export const viewMode = z.enum(["full", "controls", "changes"]);
 export const findQuery = z.string().trim().min(1).max(200);
+export const maxChars = z.int().min(1000).max(24000)
+  .describe("Characters of page text to return. Default 3200. Raise it to read a long page in one call.");
+const LOADING_WAIT_MS = 2500;
+const PLACEHOLDER_MS = 5000;
+const CLICK_EFFECT_MS = 1200;
+const RECENT_SECRET_MS = 10 * 60_000;
+const MAX_DIALOG_CHARS = 500;
 const ref = z.string().regex(/^\d+\.\d+$/);
 const key = z.enum([
   "Enter", "Escape", "Tab", "Shift+Tab",
@@ -73,6 +84,8 @@ export const runInput = z.strictObject({
   tab: z.union([z.enum(["list", "close"]), z.int().positive(), z.strictObject({ open: urlOrPath })]).optional(),
   download: downloadCommand.optional(),
   secret: secretInput.optional(),
+  dialog: z.enum(["accept", "dismiss"]).optional(),
+  screenshot: z.literal(true).optional(),
   diagnose: z.literal(true).optional(),
   mode: viewMode.optional(),
   find: findQuery.optional(),
@@ -84,10 +97,14 @@ export const runInput = z.strictObject({
   }).optional(),
   expect: expectSpec.optional(),
   offset: z.int().nonnegative().optional(),
+  maxChars: maxChars.optional(),
 }).superRefine((input, ctx) => {
-  const actions = [input.navigate, input.tab, input.download, input.secret, input.steps].filter(item => item !== undefined);
+  const actions = [input.navigate, input.tab, input.download, input.secret, input.dialog, input.screenshot, input.steps].filter(item => item !== undefined);
   if (actions.length > 1) {
-    ctx.addIssue({ code: "custom", message: "Choose at most one of steps, navigate, tab, download, or secret." });
+    ctx.addIssue({ code: "custom", message: "Choose at most one of steps, navigate, tab, download, secret, dialog, or screenshot." });
+  }
+  if (input.screenshot && [input.mode, input.find, input.waitFor, input.expect, input.offset, input.maxChars].some(item => item !== undefined)) {
+    ctx.addIssue({ code: "custom", message: "screenshot cannot be combined with observation options." });
   }
   if (input.mode === "changes" && input.offset !== undefined && input.offset > 0) {
     ctx.addIssue({ code: "custom", message: 'Cannot combine mode: "changes" with non-zero offset.' });
@@ -103,7 +120,22 @@ export type ObserveCheck = {
   actionError?: string | undefined;
   completed?: number | undefined;
   expect?: Expect | undefined;
+  maxChars?: number | undefined;
+  settled?: boolean | undefined;
 };
+
+function withLoading(outcome: Outcome, reason: string, expect: Expect | undefined): Outcome {
+  const unproven = expect?.absent !== undefined && outcome.verified === true;
+  return {
+    ...outcome,
+    ...(unproven ? { verified: false } : {}),
+    evidence: [
+      ...(unproven ? ["cannot verify absence while the page is loading"] : []),
+      `still loading: ${reason}`,
+      ...(outcome.evidence ?? []),
+    ].slice(0, 6),
+  };
+}
 
 function pageUrl(raw: string) {
   const parsed = new URL(raw);
@@ -130,16 +162,25 @@ export class Tab {
   #onPath: ((target: string, dropped: boolean) => void) | undefined;
   #lastResponse: { url: string; status: number } | undefined;
   #redactor = new SecretRedactor();
+  #recentSecrets = new SecretRedactor(RECENT_SECRET_MS);
+  #dialog: NativeDialog | undefined;
   #secretArmed = false;
   #inChallenge = false;
+  #changedAt = Date.now();
+  #clickedFrom: string | undefined;
+  #lastShape = "";
+  #waitedFor: string | undefined;
+  #settledEmpty: string | undefined;
 
   #onSecretFill = (secret: string, url: string) => {
     this.#secretArmed = true;
     this.#redactor.add(secret, url);
+    this.#recentSecrets.add(secret, url);
   };
 
   clearSecrets() {
     this.#redactor.clear();
+    this.#recentSecrets.clear();
     this.#secretArmed = false;
   }
 
@@ -216,26 +257,141 @@ export class Tab {
 
   invalidate() {
     this.#generation++;
+    this.#dialog = undefined;
     this.#view.reset();
     this.#inChallenge = false;
+    this.#changedAt = Date.now();
+    this.#clickedFrom = undefined;
+    this.#waitedFor = undefined;
+    this.#settledEmpty = undefined;
+  }
+
+  async #loading(signal?: AbortSignal): Promise<Loading | undefined> {
+    try {
+      return await (this.page instanceof BrowsePage ? this.page.loading(signal) : this.page.evaluate(pageLoading));
+    } catch {
+      signal?.throwIfAborted();
+      return;
+    }
+  }
+
+  async #capture(signal?: AbortSignal): Promise<{ tree: (Node | string)[]; title: string; truncated: boolean }> {
+    if (this.page instanceof BrowsePage) return this.page.capture(signal);
+    const [tree, title] = await Promise.all([
+      this.page.ariaSnapshotJSON({ mode: "ai", ...(signal ? { signal } : {}) }),
+      this.page.title(),
+    ]);
+    return { tree: tree as (Node | string)[], title, truncated: false };
+  }
+
+  async #settle(signal: AbortSignal | undefined, settled: boolean) {
+    while (true) {
+      if (this.page instanceof BrowsePage) await this.page.follow(signal);
+      if (!this.trusted) throw new Error("Outside trusted sites");
+      const dialog = this.page instanceof BrowsePage ? await this.page.dialog(signal) : undefined;
+      if (dialog) return { dialog };
+      const generation = this.#generation;
+      const loading = await this.#loading(signal);
+      const raw = await this.#capture(signal);
+      signal?.throwIfAborted();
+      if (generation !== this.#generation || !this.trusted) throw new Error("Page changed during observation.");
+      const shape = createHash("sha256").update(JSON.stringify(raw.tree)).digest("base64");
+      const elapsed = Date.now() - this.#changedAt;
+      if (loading?.text !== this.#settledEmpty) this.#settledEmpty = undefined;
+      if (elapsed >= PLACEHOLDER_MS) this.#settledEmpty = loading?.text;
+      const provisional = elapsed < PLACEHOLDER_MS && !this.#settledEmpty;
+      const reason = blankTree(raw.tree) ? "no readable content yet"
+        : loading && (!loading.placeholder || provisional) ? loading.reason
+        : undefined;
+      const waiting = reason && reason !== this.#waitedFor && elapsed < LOADING_WAIT_MS;
+      const noEffectYet = shape === this.#clickedFrom && elapsed < CLICK_EFFECT_MS;
+      if (settled || (!waiting && !noEffectYet)) {
+        this.#waitedFor = reason;
+        this.#clickedFrom = undefined;
+        this.#lastShape = shape;
+        return { ...raw, loading: reason };
+      }
+      await delay(100, undefined, signal ? { signal } : {});
+    }
+  }
+
+  #redacted<T>(value: T): T {
+    return this.#recentSecrets.redact(this.#redactor.redact(value));
+  }
+
+  #pausedBy(dialog: NativeDialog, check?: ObserveCheck) {
+    this.#view.reset();
+    this.#dialog = dialog;
+    const revision = ++this.#generation;
+    const message = this.#redacted(dialog.message).replace(/[\s\p{Cc}\p{Cf}]+/gu, " ").trim();
+    const news = this.page instanceof BrowsePage ? this.page.news : "";
+    if (this.page instanceof BrowsePage) this.page.clearNews();
+    const answers = dialog.type === "prompt" ? 'dialog: "dismiss"' : 'dialog: "accept" or "dismiss"';
+    return {
+      session: this.session,
+      revision,
+      url: this.#redacted(pageUrl(this.page.url())),
+      dialog: {
+        type: dialog.type,
+        message: message.length > MAX_DIALOG_CHARS ? message.slice(0, MAX_DIALOG_CHARS - 1) + "…" : message,
+      },
+      notice: [news, `The page is paused by a native ${dialog.type} dialog. Answer with ${answers} and this revision. Do not repeat the action that opened it.`].filter(Boolean).join(" "),
+      outcome: {
+        state: "uncertain" as const,
+        ...(check?.expect ? { verified: false } : {}),
+        evidence: [`${dialog.type} dialog open`],
+      },
+      ...(check?.expect && !check.actionError ? { error: "Verification failed. A dialog is open." } : {}),
+    };
+  }
+
+  async #scan(signal: AbortSignal): Promise<FrameScan[]> {
+    if (this.page instanceof BrowsePage) return this.page.scan(signal);
+    return Promise.all(this.page.frames().map(frame => frame.evaluate(scanFrame)));
+  }
+
+  async #screenshot(signal: AbortSignal) {
+    const generation = this.#generation;
+    const refuse = (error: string) => ({
+      session: this.session, revision: this.#generation, error, refused: true as const, completed: 0,
+    });
+    const check = async () => {
+      const scans = await this.#scan(signal);
+      signal.throwIfAborted();
+      if (!this.trusted || generation !== this.#generation) {
+        throw new ScreenshotRefused("Page changed. Observe again before the screenshot.");
+      }
+      refuseSensitive(scans, text => this.#recentSecrets.reveals(text));
+      return scans[0]?.document;
+    };
+    try {
+      const before = await check();
+      const picture = this.page instanceof BrowsePage
+        ? await this.page.screenshot(signal)
+        : new Picture((await this.page.screenshot({ type: "jpeg", quality: 72, timeout: 2500, signal })).toString("base64"));
+      const bytes = Buffer.byteLength(picture.data, "base64");
+      if (bytes > MAX_SCREENSHOT_BYTES) throw new ScreenshotRefused("Screenshot refused. The image exceeds 1 MiB.");
+      if (await check() !== before) throw new ScreenshotRefused("Page changed. Observe again before the screenshot.");
+      return {
+        session: this.session, revision: generation, completed: 0, url: this.#redacted(pageUrl(this.page.url())),
+        screenshot: { mimeType: picture.mimeType, bytes, area: "viewport" as const }, picture,
+      };
+    } catch (error) {
+      if (signal.aborted) return refuse("Control changed.");
+      if (generation !== this.#generation) return refuse("Page changed. Observe again before the screenshot.");
+      return refuse(error instanceof ScreenshotRefused ? error.message : "Screenshot failed. Observe again.");
+    }
   }
 
   async observe(mode: ViewMode = "full", offset = 0, find?: string, signal?: AbortSignal, check?: ObserveCheck) {
     this.#view.refs.clear();
+    this.#dialog = undefined;
+    const raw = await this.#settle(signal, check?.settled ?? false);
+    if ("dialog" in raw) return this.#pausedBy(raw.dialog, check);
     const generation = ++this.#generation;
-    if (!this.trusted) throw new Error("Outside trusted sites");
-    const options = signal ? { mode: "ai" as const, signal } : { mode: "ai" as const };
-    const raw = this.page instanceof BrowsePage
-      ? await this.page.capture(signal)
-      : await Promise.all([this.page.ariaSnapshotJSON(options), this.page.title()])
-        .then(([tree, title]) => ({ tree, title, truncated: false }));
     const tree = this.#redactor.active ? this.#redactor.redact(raw.tree) : raw.tree;
     const title = this.#redactor.active ? this.#redactor.redact(raw.title) : raw.title;
     const truncated = raw.truncated;
-    signal?.throwIfAborted();
-    if (generation !== this.#generation || !this.trusted) {
-      throw new Error("Page changed during observation.");
-    }
     const rawUrl = this.page.url();
     const cleanUrl = pageUrl(rawUrl);
     const meta = {
@@ -253,7 +409,8 @@ export class Tab {
       fullTitle: title,
       expect: check?.expect,
     };
-    const rendered = this.#view.render(tree, generation, mode, offset, find, meta, signals);
+    const rendered = this.#view.render(tree, generation, mode, offset, find, meta, signals, check?.maxChars);
+    if (raw.loading && rendered.outcome) rendered.outcome = withLoading(rendered.outcome, raw.loading, check?.expect);
     this.#inChallenge = rendered.outcome?.state === "challenge";
     let resumeDropped: "query" | "path" | undefined;
     let resumeNotice: string | undefined;
@@ -273,13 +430,20 @@ export class Tab {
     const challengeNotice = this.#inChallenge && !this.notice
       ? "Verification challenge detected. Session stays open 30 minutes for human takeover in the dashboard without polling."
       : undefined;
+    const news = this.page instanceof BrowsePage ? this.page.news : "";
+    if (this.page instanceof BrowsePage) this.page.clearNews();
+    const loadingNotice = raw.loading
+      ? `Page still loading (${raw.loading}). Content may be missing. Observe again or use waitFor.`
+      : undefined;
+    const notices = [news, this.notice, loadingNotice].filter(Boolean).join(" ");
     const error = !check?.actionError && rendered.outcome?.verified === false
       ? verificationError(rendered.outcome, check?.completed ?? 0)
       : undefined;
     return {
       session: this.session,
       revision: generation,
-      notice: this.notice || (truncated ? "Large page. Browser snapshot truncated." : undefined) || challengeNotice || resumeNotice,
+      notice: notices || (truncated ? "Large page. Browser snapshot truncated." : undefined) || challengeNotice || resumeNotice,
+      ...(raw.loading ? { loading: raw.loading } : {}),
       ...(resumeDropped ? { resumeDropped } : {}),
       ...rendered,
       ...(error ? { error } : {}),
@@ -338,16 +502,24 @@ export class Tab {
   }
 
   async run(
-    { steps = [], navigate, secret, diagnose, tab, download, revision, mode, find, offset, waitFor, expect }: Run,
+    { steps = [], navigate, secret, dialog, screenshot, diagnose, tab, download, revision, mode, find, offset, waitFor, expect, maxChars }: Run,
     signal: AbortSignal,
     secrets?: { resolve: ResolveSecret; owner: { profile: string; identity: string } },
   ) {
     if (!this.trusted && !this.#canRecoverWith(navigate) && !tab) return this.#blocked(0);
     const downloadNeedsRevision = Boolean(download && typeof download === "object" && "ref" in download);
-    if ((steps.length || navigate || secret || downloadNeedsRevision || (tab && tab !== "list")) && revision !== this.#generation) {
+    if ((steps.length || navigate || secret || dialog || downloadNeedsRevision || (tab && tab !== "list") || (screenshot && revision !== undefined)) && revision !== this.#generation) {
       return {
         session: this.session, revision: this.#generation,
         error: "Actions require the latest revision. Observe again.", refused: true as const, completed: 0,
+      };
+    }
+    if (screenshot) return this.#screenshot(signal);
+    const observedDialog = this.#dialog;
+    if (dialog && !observedDialog) {
+      return {
+        session: this.session, revision: this.#generation,
+        error: "No observed dialog. Observe again.", refused: true as const, completed: 0,
       };
     }
     if (steps.some(item => item.ref !== undefined && !this.#view.refs.has(item.ref))) {
@@ -386,6 +558,7 @@ export class Tab {
     let error: string | undefined;
     let refused = false;
     let uncertain = false;
+    const shapeBefore = this.#lastShape;
     let tabs: Awaited<ReturnType<BrowsePage["tabs"]>> | undefined;
     let file: DownloadChunk | DownloadEntry | undefined;
     let downloads: DownloadEntry[] | undefined;
@@ -411,6 +584,17 @@ export class Tab {
       } catch {
         uncertain = true;
         error = "Secret fill failed. Inspect the page before retrying.";
+      }
+    } else if (dialog && observedDialog && this.page instanceof BrowsePage) {
+      this.#dialog = undefined;
+      try {
+        await this.page.answerDialog(observedDialog, dialog, signal);
+        completed = 1;
+      } catch (err) {
+        if (err instanceof PreInputError) refused = true;
+        else uncertain = true;
+        error = err instanceof PreInputError ? err.message
+          : "Outcome unknown. The dialog may have been answered. Observe before continuing.";
       }
     } else if (tab) {
       if (!(this.page instanceof BrowsePage)) {
@@ -484,10 +668,12 @@ export class Tab {
         if (this.page instanceof BrowsePage) await this.page.navigate(url?.href ?? "back", signal);
         else if (url) await this.page.goto(url.href, { waitUntil: "domcontentloaded", signal });
         else await this.page.goBack({ waitUntil: "domcontentloaded", signal });
-      } catch {
-        uncertain = true;
-        error = "Navigation failed. Inspect the page before retrying.";
+      } catch (err) {
+        if (err instanceof PreInputError) refused = true;
+        else uncertain = true;
+        error = err instanceof PreInputError ? err.message : "Navigation failed. Inspect the page before retrying.";
       }
+      this.#changedAt = Date.now();
     } else {
       try {
         for (const item of steps) {
@@ -502,7 +688,7 @@ export class Tab {
           if (this.page instanceof BrowsePage) {
             await this.page.act(item, target, signal);
             completed++;
-            if (this.notice) {
+            if (this.page.interrupted) {
               if (completed < steps.length) {
                 uncertain = true;
                 error = "Batch interrupted. Inspect the page before continuing.";
@@ -558,25 +744,35 @@ export class Tab {
           completed++;
         }
       } catch (err) {
-        if (completed === 0 && err instanceof PreInputError) {
-          refused = true;
-          error = err.message;
+        if (err instanceof PreInputError) {
+          if (completed === 0) refused = true;
+          else uncertain = true;
+          error = completed === 0 ? err.message : `${err.message} Remaining actions skipped.`;
         } else {
           uncertain = true;
           error = "Outcome unknown. The action may have succeeded. Call run with the same session and no steps to check before retrying.";
         }
       }
     }
+    if (completed && (steps.length || secret || dialog)) {
+      this.#changedAt = Date.now();
+      this.#clickedFrom = dialog || steps[completed - 1]?.action === "click" || steps[completed - 1]?.action === "press" ? shapeBefore : undefined;
+    }
     if (waitFor && !error && !signal.aborted && this.trusted) {
       const state = waitFor.state ?? "visible";
       try {
-        if (this.page instanceof BrowsePage) await this.page.wait(waitFor, signal);
+        if (this.page instanceof BrowsePage) {
+          if (this.page.paused) throw new Error("Dialog open");
+          await this.page.wait(waitFor, signal);
+        }
         else await this.page.getByText(waitFor.text, { exact: waitFor.exact ?? true }).first().waitFor({
           state, timeout: waitFor.timeoutMs ?? 5000, signal,
         });
       } catch {
         uncertain = true;
-        error = state === "hidden"
+        error = this.page instanceof BrowsePage && this.page.paused
+          ? "A dialog is open, so waitFor was not met. Answer the dialog first."
+          : state === "hidden"
           ? "Outcome unknown. Text remained visible. Inspect before retrying."
           : "Outcome unknown. Expected text did not appear. Inspect before retrying.";
       }
@@ -591,7 +787,7 @@ export class Tab {
     }
     const finalize = (payload: Record<string, unknown>) =>
       this.#redactor.active ? this.#redactor.redact(payload) : payload;
-    const wantsObserve = mode !== undefined || find !== undefined || offset !== undefined || waitFor !== undefined || expect !== undefined;
+    const wantsObserve = mode !== undefined || find !== undefined || offset !== undefined || waitFor !== undefined || expect !== undefined || maxChars !== undefined;
     const isMetadataQuery = tab === "list" || download === "list" || Boolean(download && typeof download === "object" && "name" in download);
     if (isMetadataQuery && !wantsObserve) {
       return finalize({
@@ -601,6 +797,7 @@ export class Tab {
         ...(tabs ? { tabs } : {}),
         ...(file ? { file } : {}),
         ...(downloads ? { downloads } : {}),
+        ...(this.page instanceof BrowsePage && this.page.news ? { notice: this.page.news } : {}),
         ...diagnostics(),
         ...(refused ? { refused: true } : {}),
         ...(uncertain ? { uncertain: true } : {}),
@@ -615,6 +812,8 @@ export class Tab {
       actionError: uncertain ? error : undefined,
       completed,
       expect,
+      maxChars,
+      settled: waitFor !== undefined,
     };
     try {
       const observed = await this.#observeAfterRun(error ? "full" : mode, error ? 0 : offset, error ? undefined : find, signal, check);
@@ -625,11 +824,12 @@ export class Tab {
         ...(uncertain ? { uncertain: true } : {}),
         ...(finalError ? { error: finalError } : {}),
       });
-    } catch {
+    } catch (err) {
       if (!this.trusted) return finalize({ ...this.#blocked(completed), tabs, ...diagnostics() });
       return finalize({
         ...diagnostics(), tabs, session: this.session, revision: this.#generation,
-        error: "Observation failed. Call run with the same session and no steps before retrying any actions.",
+        error: err instanceof TabClosedError ? err.message
+          : "Observation failed. Call run with the same session and no steps before retrying any actions.",
         uncertain: true,
         completed,
         outcome: { state: "uncertain" as const, evidence: ["observation failed"] },

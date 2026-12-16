@@ -9,7 +9,8 @@ import { MAX_FILE_BYTES, safeDownloadName, safeUploadName } from "./files.ts";
 import { inputEvent } from "./profile.ts";
 import { type Registry, operation, profileName } from "./registry.ts";
 import { expectSpec } from "./state.ts";
-import { findQuery, runInput, viewMode } from "./tab.ts";
+import { Picture } from "./screenshot.ts";
+import { findQuery, maxChars, runInput, viewMode } from "./tab.ts";
 
 export const openInput = z.strictObject({
   profile: profileName.optional(),
@@ -20,6 +21,7 @@ export const openInput = z.strictObject({
   mode: viewMode.optional(),
   find: findQuery.optional(),
   expect: expectSpec.optional(),
+  maxChars: maxChars.optional(),
 }).superRefine((input, ctx) => {
   if (input.path && input.url) {
     ctx.addIssue({ code: "custom", message: "Pass either path or url, not both." });
@@ -37,6 +39,15 @@ export const openInput = z.strictObject({
 
 async function reply(operation: Promise<unknown>) {
   const result = await operation.catch(() => ({ error: "Browser unavailable. Check the display, profile and site." }));
+  const { picture, ...details } = result && typeof result === "object" && "picture" in result ? result : { picture: undefined };
+  if (picture instanceof Picture) {
+    return {
+      content: [
+        { type: "text" as const, text: JSON.stringify(details) },
+        { type: "image" as const, data: picture.data, mimeType: picture.mimeType },
+      ],
+    };
+  }
   return {
     isError: !!(result && typeof result === "object" && "error" in result && result.error),
     content: [{ type: "text" as const, text: JSON.stringify(result) }],
@@ -58,18 +69,18 @@ function tools(registry: Registry, caller: string) {
     annotations: { readOnlyHint: true },
   }, () => reply(Promise.resolve(registry.describe(caller))));
   server.registerTool("open", {
-    description: "Start or resume a session on a granted profile. Pass url (https://...) for unrestricted profiles or path/url for restricted profiles. Use resume:true alone to relaunch an idle profile at its last verified sanitized path or claim an unclaimed human handback; pass resume:true with your existing session to reattach an active lease.",
+    description: "Start or resume a session on a granted profile. Pass url (https://...) for unrestricted profiles or path/url for restricted profiles. Use resume:true alone to relaunch an idle profile at its last verified sanitized path or claim an unclaimed human handback; pass resume:true with your existing session to reattach an active lease. A loading field means content is still arriving. maxChars (1000–24000, default 3200) reads more of a long page per call.",
     inputSchema: openInput,
-  }, ({ path, url, resume, session, profile, mode, find, expect }) => {
+  }, ({ path, url, resume, session, profile, mode, find, expect, maxChars }) => {
     const names = registry.allowed(caller);
     const name = profile ?? (names.length === 1 ? names[0] : undefined);
     const target = name && names.includes(name) && registry.profiles.get(name);
     if (!target) return reply(Promise.resolve({ error: "Choose a granted profile using profiles.", refused: true as const }));
-    const view = { mode, find, expect };
+    const view = { mode, find, expect, maxChars };
     return reply(resume ? target.resume(caller, session, view) : target.open(caller, url ?? path, view));
   });
   server.registerTool("run", {
-    description: "Observe or use the latest revision for each action. Navigate a path, https:// URL, or back. Batch click, fill, type, press, select (value or label), scroll, or upload (staged file UUID or inline base64 ≤2 MiB). Helium tab accepts list, numeric id, {open: path|url}, or close. download accepts list, {ref} (metadata only), or {name, offset?} (explicit 256 KiB base64 chunk). tab:list and download list/read skip re-snapshotting unless observation options are passed. secret fills one current top-level ref ({ref, item, field}). find matches groups (including in controls mode); changes diffs full pages. waitFor matches exact text by default; expect verifies before filtering. diagnose:true returns proxy counts.",
+    description: "Observe without a revision. Every action, including navigate, needs the latest revision. Navigate a path, https:// URL, or back. Batch click, fill, type, press, select (value or label), scroll, or upload (staged file UUID or inline base64 ≤2 MiB). Helium tab accepts list, numeric id, {open: path|url}, or close. A popup opened by your action becomes the current tab, and its opener returns when it closes; notice says so. download accepts list, {ref} (metadata only), or {name, offset?} (explicit 256 KiB base64 chunk). tab:list and download list/read skip re-snapshotting unless observation options are passed. secret fills one current top-level ref ({ref, item, field}). screenshot:true alone returns the viewport as an image for charts or layout the text view misses, without changing refs; it is refused when credentials may be visible. A native dialog pauses the page: the result carries dialog {type, message}; answer it once with dialog accept or dismiss and that revision. find matches groups (including in controls mode); changes diffs full pages. waitFor matches exact text by default; expect verifies before filtering. A loading field means content is still arriving. maxChars (1000–24000, default 3200) reads more per call. diagnose:true returns proxy counts.",
     inputSchema: runInput,
   }, input => reply(owned(input.session)?.run(caller, input, registry.resolveSecret) ?? missing()));
   server.registerTool("close", {

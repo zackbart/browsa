@@ -237,6 +237,14 @@ export class SecretRedactor {
     });
   }
 
+  reveals(text: string) {
+    this.#pruneExpired();
+    const loose = (value: string) => value.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+    const looseText = loose(text);
+    return this.#entries.some(({ value }) =>
+      text.includes(value) || (loose(value).length >= 4 && looseText.includes(loose(value))));
+  }
+
   get active() {
     this.#pruneExpired();
     return this.#entries.length > 0;

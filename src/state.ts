@@ -60,15 +60,25 @@ const safeSlugSegmentPattern = /^[a-z0-9]+(?:-[a-z0-9]+){2,}$/;
 
 const botChallengePattern = /\b(?:verify you(?:'re| are) human|human verification|complete (?:the )?challenge|attention required|just a moment|checking your browser|cloudflare turnstile|are you a robot|i'?m not a robot|unusual traffic|solve (?:the )?(?:captcha|puzzle))\b/i;
 const captchaOrCheckPattern = /\b(?:captcha|security check)\b/i;
-const activeOtpPromptPattern = /\b(?:verification required|two[- ]?step verification|two[- ]?factor (?:verification|challenge|authentication required)|multi[- ]?factor (?:verification|challenge|authentication required)|enter (?:the |your )?(?:verification |security |one[- ]?time |6[- ]?digit |8[- ]?digit )?code|approve (?:this )?sign[- ]?in|confirm your identity|verify (?:your )?(?:identity|code|login|sign[- ]?in))\b/i;
+const activeOtpPromptPattern = /\b(?:verification required|enter (?:the |your )?(?:verification |security |one[- ]?time |6[- ]?digit |8[- ]?digit )?code|approve (?:this )?sign[- ]?in|confirm your identity|verify (?:your )?(?:identity|code|login|sign[- ]?in))\b/i;
+const multiFactorPattern = /\b(?:two|2|multi)[- ]?(?:step|factor) (?:verification|challenge|authentication)\b/i;
+const multiFactorTitlePattern = /^(?:two|2|multi)[- ]?(?:step|factor) (?:verification|challenge|authentication)$/i;
+const multiFactorRequiredPattern = /^(?:two|2|multi)[- ]?(?:step|factor) (?:verification|authentication) (?:is )?required(?: to (?:continue|proceed|(?:log|sign) in))?$/i;
+const multiFactorInstructionPattern = /^(?:please )?(?:check your (?:phone|device|authenticator)|(?:enter|type|input) (?:the|your|a) .*\bcode\b|(?:use|open) your (?:authenticator|security key|passkey)\b.* to (?:continue|verify|finish|(?:log|sign) in)|approve (?:the|this) (?:notification|request|prompt))|\btap (?:yes|approve)\b|^(?:we|we['’]ve|we have) (?:just )?(?:sent|texted|emailed)\b.*\b(?:code|notification|prompt)\b|\bcode (?:was |has been )?sent to\b/i;
 const otpInputPattern = /\b(?:one[- ]?time (?:code|passcode)|verification code|security code|authenticator code|two[- ]?(?:factor|step)|2fa|mfa|otp|totp|passcode)\b/i;
 const nonOtpInputPattern = /\b(?:zip|postal|postcode|amount|price|qty|quantity|total|coupon|promo|voucher|discount|cvv|cvc|phone|mobile|search|query|order|invoice|tracking)\b/i;
 const verifyPathHintPattern = /\b(?:verify|verification code|one[- ]?time|passcode|two[- ]?(?:factor|step)|2fa|mfa|otp|captcha|security check)\b/i;
-const expiryPattern = /\b(?:session (?:has )?expired|expired session|you (?:have )?(?:been )?(?:signed|logged) out|sign in again|log in again|please sign in|please log in|authentication required|login required|sign[- ]?in required|not signed in|re-?authenticate|access token expired)\b|^(?:signed|logged) out[.!]?$/i;
-const loginControlPattern = /\b(?:log\s*in|sign\s*in|member\s+login)\b/i;
-const signOutControlPattern = /^(?:sign\s*out|log\s*out|log\s*off)\b/i;
-const passwordInputPattern = /\b(?:password|passcode)\b/i;
+const sessionEndedPattern = /^(?:(?:(?:your|the|this) )?(?:login )?session (?:has |is )?(?:expired|timed out|ended)|you(?:['’]ve| have| were| are)? (?:been )?(?:signed|logged) out|you(?:['’]re| are) (?:not|no longer) (?:signed|logged) in)(?: (?:due|because|after|of)\b.*)?$/i;
+const loginRequiredPattern = /^(?:please (?:(?:log|sign) in|re-?authenticate)(?: again)?|(?:log|sign) in again|(?:authentication|log[\s-]?in|sign[\s-]?in) (?:is )?required|not signed in|(?:signed|logged) out)(?: to .+)?$/i;
+const loginButtonPattern = /^(?:member )?(?:log|sign)\s*in(?:\s*(?:\/|or\b|again\b).*)?$/i;
+const loginPromptPattern = /^(?:member )?(?:log|sign)[\s-]*in(?: (?:to|with|or|again|page)\b.*)?$/i;
+const loginProviderPattern = /^(?:continue|(?:log|sign)\s*in) with \S/i;
+const loginPathPattern = /(?:^|\/)(?:log|sign)[_-]?in(?:\/|$)/i;
+const passwordInputPattern = /^(?:enter )?(?:your )?(?:account )?password\b/i;
+const identifierInputPattern = /^(?:enter )?(?:your )?(?:e-?mail|user\s*(?:name|id)|phone|mobile)\b/i;
+const signOutControlPattern = /^(?:sign|log)\s*(?:out|off)(?: (?:of\b|from\b|all\b|\().*)?$/i;
 const headingOrDialogRoles = new Set(["dialog", "alertdialog", "heading"]);
+const dialogRoles = new Set(["dialog", "alertdialog"]);
 const promptRoles = new Set(["dialog", "alertdialog", "alert", "heading"]);
 const nonPromptRoles = new Set(["link", "menuitem", "menuitemcheckbox", "menuitemradio", "tab", "row", "cell", "listitem", "article"]);
 
@@ -141,19 +151,44 @@ function addEvidence(list: string[], value: string | undefined) {
   if (item && !list.includes(item)) list.push(item);
 }
 
+function sentences(text: string) {
+  return text.split(/[.!?,;](?:\s+|$)/).map(part => part.trim());
+}
+
+function titleSentences(title: string) {
+  return title.split(/\s+[-|–—·•:]\s+/).flatMap(sentences);
+}
+
+function loginEvidence(rows: readonly Row[], title: string, pathname: string) {
+  const prompt = titleSentences(title).some(part => loginPromptPattern.test(part)) ||
+    rows.some(row => !row.content && headingOrDialogRoles.has(row.role) && sentences(row.label).some(part => loginPromptPattern.test(part)));
+  const buttons = rows.filter(row => row.role === "button" && loginButtonPattern.test(row.label));
+  const signedOut = rows.filter(row => {
+    if (row.role === "textbox" && passwordInputPattern.test(row.label)) {
+      return prompt || loginPathPattern.test(pathname) || buttons.some(button => Boolean(button.content) === Boolean(row.content));
+    }
+    if (row.content) return false;
+    if (row.role === "textbox") return prompt && identifierInputPattern.test(row.label);
+    return buttons.includes(row) || prompt && ["button", "link"].includes(row.role) && loginProviderPattern.test(row.label);
+  }).map(row => row.description);
+  return { prompt, signedOut };
+}
+
 export function assessPage(input: SignalInput): Outcome {
   const currentPath = input.pathname ?? cleanPathname(input.url);
   const title = input.fullTitle ?? input.title;
   const fromPath = input.requestedPath ? cleanPathname(input.requestedPath) : undefined;
   const redirected = Boolean(fromPath && fromPath !== currentPath);
-  const redirectedToAuth = Boolean(redirected && fromPath && !isAuthPath(fromPath) && isAuthPath(currentPath));
   const isVerifyPath = verifyPathPattern.test(currentPath);
 
   const challengeEvidence: string[] = [];
   const expiryEvidence: string[] = [];
   const signedOutEvidence: string[] = [];
-  const signedInEvidence: string[] = [];
   const alertEvidence: string[] = [];
+  const signedInEvidence = input.rows
+    .filter(row => row.control && ["link", "button", "menuitem"].includes(row.role) && signOutControlPattern.test(row.label))
+    .map(row => row.description);
+  const ambientExpiryEvidence = signedInEvidence.length ? signedOutEvidence : expiryEvidence;
 
   if (input.challenge?.status === "blocked") {
     addEvidence(challengeEvidence, `challenge: ${input.challenge.recommendation}`);
@@ -161,7 +196,12 @@ export function assessPage(input: SignalInput): Outcome {
   if (input.httpStatus === 429) {
     addEvidence(challengeEvidence, "http 429");
   }
+  const instructed = input.rows.some(row => (row.alert || !row.content && !nonPromptRoles.has(row.role)) &&
+    sentences(row.label).some(part => multiFactorInstructionPattern.test(part)));
+  const asksForFactor = (text: string) => multiFactorPattern.test(text) && (instructed || titleSentences(text).some(part =>
+    multiFactorRequiredPattern.test(part) || loginPathPattern.test(currentPath) && multiFactorTitlePattern.test(part)));
   if (
+    asksForFactor(title) ||
     botChallengePattern.test(title) ||
     captchaOrCheckPattern.test(title) ||
     activeOtpPromptPattern.test(title) ||
@@ -173,15 +213,8 @@ export function assessPage(input: SignalInput): Outcome {
   if (input.httpStatus === 401) {
     addEvidence(expiryEvidence, "http 401");
   }
-  if (redirectedToAuth && fromPath) {
-    addEvidence(expiryEvidence, `redirected from ${fromPath} to ${currentPath}`);
-  }
-  if (expiryPattern.test(title)) {
-    addEvidence(expiryEvidence, `title ${input.title}`);
-  }
-
-  if (isAuthPath(currentPath)) {
-    addEvidence(signedOutEvidence, `path ${currentPath}`);
+  if (titleSentences(title).some(part => sessionEndedPattern.test(part) || loginRequiredPattern.test(part))) {
+    addEvidence(ambientExpiryEvidence, `title ${input.title}`);
   }
 
   for (const row of input.rows) {
@@ -197,26 +230,32 @@ export function assessPage(input: SignalInput): Outcome {
       if (botChallengePattern.test(row.label)) {
         addEvidence(challengeEvidence, row.description);
       } else if ((isPrompt || row.role === "text" || row.role === "paragraph") &&
-        (captchaOrCheckPattern.test(row.label) || activeOtpPromptPattern.test(row.label))) {
+        (captchaOrCheckPattern.test(row.label) || activeOtpPromptPattern.test(row.label) || asksForFactor(row.label))) {
         addEvidence(challengeEvidence, row.description);
       } else if (isVerifyPath && isPrompt && verifyPathHintPattern.test(row.label)) {
         addEvidence(challengeEvidence, row.description);
       }
     }
-    if ((row.alert || !inContent) && expiryPattern.test(row.label)) {
-      addEvidence(expiryEvidence, row.description);
+    if (!row.control) {
+      const prompted = row.alert || dialogRoles.has(row.role);
+      const parts = sentences(row.label);
+      const sessionEnded = parts.some(part => sessionEndedPattern.test(part));
+      if (prompted && (sessionEnded || parts.some(part => loginRequiredPattern.test(part)))) {
+        addEvidence(expiryEvidence, row.description);
+      } else if (!inContent && sessionEnded) {
+        addEvidence(ambientExpiryEvidence, row.description);
+      }
     }
     if (row.alert) addEvidence(alertEvidence, row.description);
-    if (row.control && ["link", "button", "menuitem"].includes(row.role) && signOutControlPattern.test(row.label)) {
-      addEvidence(signedInEvidence, row.description);
-    } else if (row.control && loginControlPattern.test(row.label)) {
-      addEvidence(signedOutEvidence, row.description);
-    } else if (row.role === "textbox" && passwordInputPattern.test(row.label)) {
-      addEvidence(signedOutEvidence, row.description);
-    } else if (headingOrDialogRoles.has(row.role) && loginControlPattern.test(row.label)) {
-      addEvidence(signedOutEvidence, row.description);
-    }
   }
+
+  const login = loginEvidence(input.rows, title, currentPath);
+  for (const item of login.signedOut) addEvidence(signedOutEvidence, item);
+  const redirectedToLogin = Boolean(
+    redirected && fromPath && !isAuthPath(fromPath) && isAuthPath(currentPath) &&
+    (login.prompt || login.signedOut.length) && !signedInEvidence.length,
+  );
+  if (redirectedToLogin) addEvidence(expiryEvidence, `redirected from ${fromPath} to ${currentPath}`);
 
   const hasChallenge = challengeEvidence.length > 0;
   const hasExpiry = expiryEvidence.length > 0;
@@ -256,6 +295,7 @@ export function assessPage(input: SignalInput): Outcome {
     if (absent !== undefined) {
       const needle = absent.toLowerCase();
       if (input.truncated) expectFailures.push("cannot verify absence in a truncated snapshot");
+      else if (!input.rows.length) expectFailures.push("cannot verify absence on an empty page");
       const unwantedRow = input.rows.find(row => row.label.toLowerCase().includes(needle));
       if (unwantedRow || title.toLowerCase().includes(needle)) {
         expectFailures.push(`unexpected text: ${unwantedRow ? unwantedRow.description : input.title}`);
@@ -285,7 +325,7 @@ export function assessPage(input: SignalInput): Outcome {
   if (input.truncated) addEvidence(evidence, "snapshot truncated");
   if (input.actionError) addEvidence(evidence, input.actionError);
 
-  const reportRedirect = Boolean(redirected && fromPath && (redirectedToAuth || hasChallenge || hasExpiry || expectFailures.length > 0));
+  const reportRedirect = Boolean(redirected && fromPath && (redirectedToLogin || hasChallenge || hasExpiry || expectFailures.length > 0));
   return {
     state,
     ...(verified !== undefined ? { verified } : {}),

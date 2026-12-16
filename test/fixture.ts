@@ -110,6 +110,7 @@ const result = z.object({
   nextOffset: z.number().optional(),
   total: z.number().optional(),
   closed: z.boolean().optional(),
+  loading: z.string().optional(),
   error: z.string().optional(),
   downloads: z.array(z.object({ name: z.string(), size: z.number() })).optional(),
   file: z.object({
@@ -284,6 +285,12 @@ export async function fixture(t: TestContext, idleMs?: number) {
       const q = parsed.searchParams.get("q") ?? "";
       const status = parsed.searchParams.get("status") ?? "";
       return response.end(`<!doctype html><title>Search results</title><h1>Results for ${q} (${status})</h1><a href="/search">Back to search</a>`);
+    }
+    if (request.url === "/delayed-orders") {
+      return response.end(`<!doctype html><title>Delayed orders</title><main><h1>Orders</h1><p id="status"></p>
+        <button onclick="document.getElementById('status').textContent='Loading orders...'">Refresh</button>
+        <table><thead><tr><th>Order</th></tr></thead><tbody></tbody></table></main>
+        <script>setTimeout(()=>{document.querySelector("tbody").innerHTML=[1,2,3,4,5].map(n=>"<tr><td>Delayed order "+n+"</td></tr>").join("")},900)</script>`);
     }
     if (request.url === "/orders") return response.end(ordersPage);
     if (parsed.pathname === "/otp-echo") {

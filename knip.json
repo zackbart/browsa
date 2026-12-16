@@ -5,6 +5,8 @@
     "test/*.test.ts",
     "test/bench.ts",
     "test/helium.ts",
+    "test/helium-page.ts",
+    "test/helium-popup.ts",
     "test/helium-workflow.ts",
     "ui/app.ts"
   ],
