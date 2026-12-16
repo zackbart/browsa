@@ -113,6 +113,13 @@ export class Profile {
     reject: (error: Error) => void;
   } | undefined;
   #moveScheduled = false;
+  #queuedScroll: {
+    control: string;
+    event: Extract<Input, { type: "scroll" }>;
+    resolve: () => void;
+    reject: (error: Error) => void;
+  } | undefined;
+  #scrollScheduled = false;
 
   constructor(
     directory: string,
@@ -227,6 +234,7 @@ export class Profile {
   #release(context: Pick<BrowserContext, "close">) {
     if (this.#active?.context !== context) return;
     this.#dropQueuedMove(new Error("Control unavailable"));
+    this.#dropQueuedScroll(new Error("Control unavailable"));
     this.#stopActiveStream();
     this.#emitStatus({ type: "status", state: "ended" });
     this.#viewers.clear();
@@ -473,6 +481,7 @@ export class Profile {
     try {
       this.#pending = this.#launch(target);
       await this.#pending;
+      await this.#bringToFront();
     } finally {
       this.#pending = undefined;
       if (!this.#active) this.#control = undefined;
@@ -504,6 +513,19 @@ export class Profile {
   #dropQueuedMove(error?: Error) {
     const queued = this.#queuedMove;
     this.#queuedMove = undefined;
+    if (!queued) return;
+    if (error) queued.reject(error);
+    else queued.resolve();
+  }
+
+  async #bringToFront() {
+    const page = this.#active?.tab.page;
+    if (page instanceof BrowsePage) await page.bringToFront();
+  }
+
+  #dropQueuedScroll(error?: Error) {
+    const queued = this.#queuedScroll;
+    this.#queuedScroll = undefined;
     if (!queued) return;
     if (error) queued.reject(error);
     else queued.resolve();
@@ -603,10 +625,10 @@ export class Profile {
         };
         await cdp.send("Page.startScreencast", {
           format: "jpeg",
-          quality: 58,
+          quality: 55,
           maxWidth: 1280,
           maxHeight: 720,
-          everyNthFrame: 2,
+          everyNthFrame: 1,
         });
       }
       firstFrameTimer = setTimeout(() => {
@@ -684,12 +706,15 @@ export class Profile {
     this.#controller.abort();
     await this.#pending?.catch(() => {});
     this.#active?.tab.invalidate();
+    await this.#bringToFront();
     this.#schedule();
     this.#syncStream();
   }
 
   handBack() {
     if (!this.#control || !this.#active || this.#pending || this.#ending) throw new Error("Busy");
+    this.#dropQueuedMove(new Error("Control unavailable"));
+    this.#dropQueuedScroll(new Error("Control unavailable"));
     if (this.#active.tab.page instanceof BrowsePage) this.#active.tab.page.resetButtons();
     this.#active.tab.invalidate();
     this.#active.tab.notice = "";
@@ -811,7 +836,37 @@ export class Profile {
         this.#inputTail = this.#inputTail.catch(() => {}).then(drain);
       });
     }
-    if (event.type === "down" || event.type === "up" || event.type === "click" || event.type === "scroll") {
+    if (event.type === "scroll") {
+      this.#dropQueuedMove();
+      return new Promise<undefined>((resolve, reject) => {
+        const existing = this.#queuedScroll;
+        const merged: Extract<Input, { type: "scroll" }> = existing && existing.control === control ? {
+          type: "scroll",
+          x: event.x,
+          y: event.y,
+          dx: Math.max(-4000, Math.min(4000, (existing.event.dx ?? 0) + (event.dx ?? 0))),
+          dy: Math.max(-4000, Math.min(4000, existing.event.dy + event.dy)),
+        } : event;
+        if (existing) existing.resolve();
+        this.#queuedScroll = { control, event: merged, resolve: () => resolve(undefined), reject };
+        if (this.#scrollScheduled) return;
+        this.#scrollScheduled = true;
+        const drain = async () => {
+          this.#scrollScheduled = false;
+          const queued = this.#queuedScroll;
+          this.#queuedScroll = undefined;
+          if (!queued) return;
+          try {
+            await this.#runInput(page, queued.control, queued.event);
+            queued.resolve();
+          } catch (error) {
+            queued.reject(error instanceof Error ? error : new Error("Control unavailable"));
+          }
+        };
+        this.#inputTail = this.#inputTail.catch(() => {}).then(drain);
+      });
+    }
+    if (event.type === "down" || event.type === "up" || event.type === "click") {
       this.#dropQueuedMove();
     }
     const next = this.#inputTail.catch(() => {}).then(() => this.#runInput(page, control, event));
@@ -827,6 +882,7 @@ export class Profile {
     this.#controller.abort();
     clearTimeout(this.#expiry);
     this.#dropQueuedMove(new Error("Control unavailable"));
+    this.#dropQueuedScroll(new Error("Control unavailable"));
     this.#stopActiveStream();
     this.#emitStatus({ type: "status", state: "ended" });
     this.#viewers.clear();

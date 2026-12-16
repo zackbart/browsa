@@ -261,7 +261,7 @@ export async function serve(registry: Registry, gate: Gate, ports = { mcp: 0, da
           if (!profile || !session || profile.session !== session) return reject(404);
           const ws = acceptWebSocket(req, socket, head, 131_072);
           if (!ws) return reject(400);
-          const maxInFlight = 2;
+          const maxInFlight = 3;
           let queuedFrame: Buffer | undefined;
           let ackMode = false;
           let inFlight = 0;

@@ -335,7 +335,7 @@ document.addEventListener("contextmenu", event => {
 let wheelDx = 0;
 let wheelDy = 0;
 let wheelPoint = { x: 640, y: 360 };
-let wheelRaf = 0;
+let wheelTimer: number | undefined;
 
 document.addEventListener("wheel", event => {
   const canvas = screen();
@@ -345,9 +345,9 @@ document.addEventListener("wheel", event => {
   wheelDx += event.deltaX * scale;
   wheelDy += event.deltaY * scale;
   wheelPoint = point(canvas, event);
-  if (wheelRaf) return;
-  wheelRaf = requestAnimationFrame(() => {
-    wheelRaf = 0;
+  if (wheelTimer !== undefined) return;
+  wheelTimer = window.setTimeout(() => {
+    wheelTimer = undefined;
     const active = screen();
     const dx = Math.max(-2000, Math.min(2000, Math.round(wheelDx)));
     const dy = Math.max(-2000, Math.min(2000, Math.round(wheelDy)));
@@ -355,7 +355,7 @@ document.addEventListener("wheel", event => {
     wheelDy = 0;
     if (!active?.dataset.control || (!dx && !dy)) return;
     sendInput(active, { type: "scroll", ...wheelPoint, dx, dy });
-  });
+  }, 40);
 }, { passive: false });
 
 let lastPasteAt = 0;

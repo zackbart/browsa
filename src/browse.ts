@@ -597,8 +597,13 @@ export class BrowsePage {
     return this.#tab;
   }
 
+  async bringToFront() {
+    await this.#relay.cdp(this.#tab, "Page.bringToFront", {}, 3000).catch(() => {});
+  }
+
   async startScreencast(onFrame: (frame: Buffer) => void) {
     const tab = this.#tab;
+    await this.#relay.cdp(tab, "Page.bringToFront", {}, 3000).catch(() => {});
     const stop = await this.#relay.startScreencast(tab, onFrame);
     return { tab, stop };
   }
