@@ -136,7 +136,8 @@ async function dashboard(registry: Registry, owner: string, req: IncomingMessage
     await registry.change(operation.parse(await body(req)));
   } else return res.writeHead(404).end();
   res.setHeader("Content-Type", "application/json");
-  return res.end(JSON.stringify({ owner, profiles: registry.list(), demo: registry.demo }));
+  const vault = registry.vaultStatus?.();
+  return res.end(JSON.stringify(vault ? { owner, profiles: registry.list(), demo: registry.demo, vault } : { owner, profiles: registry.list(), demo: registry.demo }));
 }
 
 const sessionHeader = z.uuid();

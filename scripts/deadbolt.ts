@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { parse as parseDomain } from "tldts";
 import { z } from "zod";
 import { httpsOrigin, secretField, secretItem } from "../src/credentials.ts";
 
@@ -33,25 +34,19 @@ const vaultRuleSchema = z.strictObject({
 
 type ItemRule = z.infer<typeof itemRuleSchema>;
 type VaultRule = z.infer<typeof vaultRuleSchema>;
+type VaultHealth = "unlocked" | "locked" | "unknown";
 
 const rulesSchema = z.array(z.union([itemRuleSchema, vaultRuleSchema]));
 
-const TWO_PART_SUFFIXES = new Set([
-  "ac.uk", "co.in", "co.jp", "co.kr", "co.nz", "co.uk", "co.za",
-  "com.au", "com.br", "com.hk", "com.mx", "com.sg", "gov.uk",
-  "ne.jp", "net.au", "or.jp", "org.au", "org.uk",
+const MULTI_TENANT_SITES = new Set([
+  "auth0.com", "force.com", "okta.com", "salesforce.com",
+  "sharepoint.com", "shopify.com", "squarespace.com", "substack.com", "zendesk.com",
 ]);
 
-const SHARED_HOST_SUFFIXES = new Set([
-  "amazonaws.com", "appspot.com", "atlassian.net", "azurewebsites.net",
-  "blogspot.com", "cloudfront.net", "firebaseapp.com", "fly.dev", "force.com",
-  "framer.website", "gitbook.io", "github.io", "herokuapp.com", "myshopify.com",
-  "netlify.app", "notion.site", "onrender.com", "pages.dev", "r2.dev",
-  "railway.app", "salesforce.com", "sharepoint.com", "shopify.com",
-  "squarespace.com", "substack.com", "supabase.co", "ts.net", "vercel.app",
-  "web.app", "webflow.io", "wixsite.com", "wordpress.com", "workers.dev",
-  "zendesk.com",
-]);
+const SITE_ALIASES: readonly (readonly string[])[] = [
+  ["microsoft.com", "microsoftonline.com", "live.com"],
+  ["ovhcloud.com", "ovh.com"],
+];
 
 const sharedSocket = process.env.BROWSA_SECRET_SOCKET || undefined;
 const localConnector = fileURLToPath(new URL("../src/connector.ts", import.meta.url));
@@ -80,19 +75,15 @@ function parseHostname(raw: string): string | undefined {
 }
 
 function registrableSite(host: string): string | undefined {
-  if (/^\d+(?:\.\d+)*$/.test(host) || host.includes(":")) return undefined;
-  const labels = host.split(".");
-  if (labels.length < 2 || labels.some(part => !part)) return undefined;
-  const lastTwo = labels.slice(-2).join(".");
-  if (SHARED_HOST_SUFFIXES.has(lastTwo)) return undefined;
-  if (TWO_PART_SUFFIXES.has(lastTwo)) {
-    return labels.length >= 3 ? labels.slice(-3).join(".") : undefined;
-  }
-  return lastTwo;
+  const info = parseDomain(host, { allowPrivateDomains: true });
+  if (!info.domain || info.isIp) return undefined;
+  if (MULTI_TENANT_SITES.has(info.domain)) return undefined;
+  return info.domain;
 }
 
-function isApexOrWww(host: string, site: string): boolean {
-  return host === site || host === "www." + site;
+function equivalentSites(a: string, b: string): boolean {
+  if (a === b) return true;
+  return SITE_ALIASES.some(group => group.includes(a) && group.includes(b));
 }
 
 function originMatchesCandidates(origin: string, candidates: readonly string[]): boolean {
@@ -103,7 +94,7 @@ function originMatchesCandidates(origin: string, candidates: readonly string[]):
     if (!candidateHost) continue;
     if (originHost === candidateHost) return true;
     const candidateSite = registrableSite(candidateHost);
-    if (originSite && candidateSite && isApexOrWww(candidateHost, candidateSite) && originSite === candidateSite) {
+    if (originSite && candidateSite && equivalentSites(originSite, candidateSite)) {
       return true;
     }
   }
@@ -114,7 +105,7 @@ function lookupVaultLogin(
   item: string,
   tags: readonly string[] | undefined,
   env: NodeJS.ProcessEnv,
-): { status: "found"; id: string; label: string } | { status: "not_found" } | { status: "vault_failed" } {
+): { status: "found"; id: string; label: string } | { status: "not_found" } | { status: "vault_locked" } | { status: "vault_failed" } {
   const queries = tags?.length ? tags.map(tag => ["-v", "agents", "ls", "--type", "login", "-t", tag]) : [["-v", "agents", "ls", "--type", "login"]];
   for (const args of queries) {
     const result = spawnSync("deadbolt", args, {
@@ -123,6 +114,7 @@ function lookupVaultLogin(
       timeout: 2500,
       env,
     });
+    if (result.status === 3) return { status: "vault_locked" };
     if (result.status !== 0) return { status: "vault_failed" };
     for (const line of result.stdout.split(/\r?\n/)) {
       if (!line) continue;
@@ -139,14 +131,15 @@ function loginCandidates(
   id: string,
   label: string,
   env: NodeJS.ProcessEnv,
-): { status: "ok"; candidates: string[] } | { status: "vault_failed" } {
+): { status: "ok"; candidates: string[] } | { status: "vault_locked" } | { status: "vault_failed" } {
   const urlResult = spawnSync("deadbolt", ["-v", "agents", "get", id, "-f", "url"], {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "ignore"],
     timeout: 2500,
     env,
   });
-  if (urlResult.error || urlResult.signal || urlResult.status === 3 || urlResult.status === 4) {
+  if (urlResult.status === 3) return { status: "vault_locked" };
+  if (urlResult.error || urlResult.signal || urlResult.status === 4) {
     return { status: "vault_failed" };
   }
   if (urlResult.status === 0 && urlResult.stdout.trim()) {
@@ -155,6 +148,32 @@ function loginCandidates(
   }
   const firstToken = label.trim().split(/\s+/)[0];
   return { status: "ok", candidates: firstToken ? [firstToken] : [] };
+}
+
+function probeVault(env: NodeJS.ProcessEnv): VaultHealth {
+  const jsonStatus = spawnSync("deadbolt", ["status", "--json"], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+    timeout: 2500,
+    env,
+  });
+  if (jsonStatus.status === 3) return "locked";
+  if (jsonStatus.status === 0 && jsonStatus.stdout.trim()) {
+    try {
+      const parsed = JSON.parse(jsonStatus.stdout) as { status?: { unlocked?: unknown } };
+      if (typeof parsed.status?.unlocked === "boolean") {
+        return parsed.status.unlocked ? "unlocked" : "locked";
+      }
+    } catch {}
+  }
+  const fallback = spawnSync("deadbolt", ["-v", "agents", "ls", "--type", "login"], {
+    stdio: "ignore",
+    timeout: 2500,
+    env,
+  });
+  if (fallback.status === 0) return "unlocked";
+  if (fallback.status === 3) return "locked";
+  return "unknown";
 }
 
 function isItemRule(rule: ItemRule | VaultRule): rule is ItemRule {
@@ -179,31 +198,41 @@ function connector(container: string | undefined): [command: string, args: strin
     : [process.execPath, [localConnector]];
 }
 
+function sendBridge(container: string | undefined, payload: object) {
+  const [command, args] = connector(container);
+  return spawnSync(command, args, {
+    input: JSON.stringify(payload) + "\n",
+    stdio: ["pipe", "ignore", "ignore"],
+    timeout: 3000,
+    env: { HOME: process.env.HOME, PATH: process.env.PATH, BROWSA_SECRET_SOCKET: sharedSocket },
+  });
+}
+
+function reportStatus(container: string | undefined, vault: VaultHealth) {
+  sendBridge(container, { type: "status", vault });
+}
+
 function deliver(container: string | undefined, id: string, origin?: string, reason?: string) {
   const value = origin ? process.env.BROWSA_SECRET : undefined;
   const effectiveReason = reason ?? (origin && !value ? "vault_failed" : undefined);
   if (effectiveReason) process.stderr.write("Secret fill refused (" + effectiveReason + ").\n");
   const secret = origin && value ? { origin, value } : undefined;
-  const [command, args] = connector(container);
-  const result = spawnSync(command, args, {
-    input: JSON.stringify({ id, secret, reason: effectiveReason }) + "\n",
-    stdio: ["pipe", "ignore", "ignore"],
-    timeout: 3000,
-    env: { HOME: process.env.HOME, PATH: process.env.PATH, BROWSA_SECRET_SOCKET: sharedSocket },
-  });
+  const result = sendBridge(container, { id, secret, reason: effectiveReason });
   if (result.status !== 0) process.exitCode = 1;
 }
 
-function authorize(container: string | undefined, line: string, file: string) {
-  const { id, identity, profile, origin, item, field } = jobSchema.parse(JSON.parse(line));
-  const deny = (reason: string) => deliver(container, id, undefined, reason);
+function evaluate(
+  request: Omit<z.infer<typeof jobSchema>, "id">,
+  file: string,
+  env: NodeJS.ProcessEnv,
+): { ok: true; item: string } | { ok: false; reason: string } {
+  const { identity, profile, origin, item, field } = request;
   let parsed;
   try {
     parsed = rulesSchema.parse(JSON.parse(readFileSync(file, "utf8")));
   } catch {
-    return deny("invalid_rules");
+    return { ok: false, reason: "invalid_rules" };
   }
-  const env = deadboltEnv(container);
   const itemRules = parsed.filter((rule): rule is ItemRule =>
     isItemRule(rule) && rule.identity === identity && rule.profile === profile && rule.item === item,
   );
@@ -211,9 +240,7 @@ function authorize(container: string | undefined, line: string, file: string) {
     !isItemRule(rule) && rule.identity === identity && rule.profile === profile,
   );
 
-  let approvedItem: string | undefined;
   let denial: string | undefined;
-
   if (itemRules.length) {
     const byOrigin = itemRules.filter(rule => rule.origins.includes(origin));
     if (!byOrigin.length) {
@@ -221,19 +248,23 @@ function authorize(container: string | undefined, line: string, file: string) {
     } else if (!byOrigin.some(rule => rule.fields.includes(field))) {
       denial = "field_denied";
     } else {
-      approvedItem = item;
+      return { ok: true, item };
     }
   }
 
-  if (!approvedItem && vaultRules.length) {
+  if (vaultRules.length) {
     let sawOriginDenied = false;
     let sawFieldDenied = false;
     for (const rule of vaultRules) {
       const lookup = lookupVaultLogin(item, rule.tags, env);
-      if (lookup.status === "vault_failed") return deny("vault_failed");
+      if (lookup.status === "vault_locked" || lookup.status === "vault_failed") {
+        return { ok: false, reason: lookup.status };
+      }
       if (lookup.status === "not_found") continue;
       const candidates = loginCandidates(lookup.id, lookup.label, env);
-      if (candidates.status === "vault_failed") return deny("vault_failed");
+      if (candidates.status === "vault_locked" || candidates.status === "vault_failed") {
+        return { ok: false, reason: candidates.status };
+      }
       if (!originMatchesCandidates(origin, candidates.candidates)) {
         sawOriginDenied = true;
         continue;
@@ -242,31 +273,60 @@ function authorize(container: string | undefined, line: string, file: string) {
         sawFieldDenied = true;
         continue;
       }
-      approvedItem = lookup.id;
-      break;
+      return { ok: true, item: lookup.id };
     }
-    if (!approvedItem) {
-      denial = sawFieldDenied ? "field_denied" : sawOriginDenied ? "origin_denied" : denial ?? "rule_denied";
-    }
+    denial = sawFieldDenied ? "field_denied" : sawOriginDenied ? "origin_denied" : denial ?? "rule_denied";
   }
 
-  if (!approvedItem) return deny(denial ?? "rule_denied");
+  return { ok: false, reason: denial ?? "rule_denied" };
+}
 
-  const ref = "deadbolt://agents/" + approvedItem + "/" + field;
+function authorize(container: string | undefined, line: string, file: string) {
+  const { id, ...request } = jobSchema.parse(JSON.parse(line));
+  const env = deadboltEnv(container);
+  const decision = evaluate(request, file, env);
+  if (!decision.ok) {
+    if (decision.reason === "vault_locked") reportStatus(container, "locked");
+    return deliver(container, id, undefined, decision.reason);
+  }
+  const ref = "deadbolt://agents/" + decision.item + "/" + request.field;
   const child = spawnSync("deadbolt", [
     "run", "--env", "BROWSA_SECRET=" + ref, "--",
-    process.execPath, import.meta.filename, "deliver", id, origin,
+    process.execPath, import.meta.filename, "deliver", id, request.origin,
   ], {
     stdio: "ignore",
     timeout: 6000,
     env,
   });
-  if (child.status !== 0) deny("vault_failed");
+  if (child.status === 3) {
+    reportStatus(container, "locked");
+    deliver(container, id, undefined, "vault_locked");
+  } else if (child.status !== 0) {
+    deliver(container, id, undefined, "vault_failed");
+  }
 }
 
 if (process.argv[2] === "deliver") {
   const container = containerId();
   deliver(container, z.uuid().parse(process.argv[3]), httpsOrigin.parse(process.argv[4]));
+} else if (process.argv[2] === "check") {
+  const [, , , file, identity, profile, item, origin, field = "password"] = process.argv;
+  if (!file || !identity || !profile || !item || !origin) {
+    throw new Error("Usage: deadbolt.ts check <rules> <identity> <profile> <item> <origin> [field]");
+  }
+  const decision = evaluate({
+    identity,
+    profile,
+    item: secretItem.parse(item),
+    origin: httpsOrigin.parse(origin),
+    field: secretField.parse(field),
+  }, file, deadboltEnv(undefined));
+  if (decision.ok) {
+    console.log("allow " + decision.item);
+  } else {
+    console.log("deny " + decision.reason);
+    process.exitCode = 1;
+  }
 } else {
   const file = process.argv[2];
   if (!file) throw new Error("Pass a private JSON file of secret-fill rules.");
@@ -292,7 +352,17 @@ if (process.argv[2] === "deliver") {
     const watch = spawn(command, [...args, "watch"], {
       stdio: ["pipe", "pipe", "inherit"],
     });
+    const env = deadboltEnv(container);
+    const publish = () => {
+      if (!lifecycle.signal.aborted && !watch.killed) reportStatus(container, probeVault(env));
+    };
+    const initial = setTimeout(publish, 150);
+    initial.unref();
+    const heartbeat = setInterval(publish, 30000);
+    heartbeat.unref();
     disconnect = () => {
+      clearTimeout(initial);
+      clearInterval(heartbeat);
       watch.stdin.end();
       watch.kill();
     };
@@ -304,6 +374,8 @@ if (process.argv[2] === "deliver") {
         process.stderr.write("Secret fill refused. Check the local rules file.\n");
       }
     }
+    clearTimeout(initial);
+    clearInterval(heartbeat);
     if (!persistent || lifecycle.signal.aborted) break;
     await delay(2000, undefined, { signal: lifecycle.signal }).catch(() => {});
   } while (!lifecycle.signal.aborted);

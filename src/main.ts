@@ -12,7 +12,10 @@ const access = cloudflare(JSON.parse(process.env.BROWSA_ACCESS ?? "null"));
 await mkdir(root, { recursive: true, mode: 0o700 });
 const registry = new Registry(root, 600000);
 const credentials = process.env.BROWSA_CONTAINER === "1" ? await credentialBridge(process.env.BROWSA_SECRET_SOCKET || undefined) : undefined;
-if (credentials) registry.resolveSecret = credentials.resolve;
+if (credentials) {
+  registry.resolveSecret = credentials.resolve;
+  registry.vaultStatus = credentials.vaultStatus;
+}
 const server = await serve(registry, access, { mcp: 7317, dashboard: 7318 },
   process.env.BROWSA_CONTAINER === "1" ? "0.0.0.0" : "127.0.0.1");
 console.log("Browsa is ready");

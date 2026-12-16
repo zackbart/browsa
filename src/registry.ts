@@ -1,3 +1,4 @@
+import type { VaultState } from "./credentials.ts";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
@@ -26,6 +27,7 @@ export class Registry {
   readonly idleMs: number;
   readonly demo: boolean;
   resolveSecret?: ResolveSecret;
+  vaultStatus?: () => VaultState;
 
   constructor(root: string, idleMs: number, demo = false) {
     this.root = root;
@@ -92,9 +94,11 @@ export class Registry {
   }
 
   describe(caller: string) {
+    const vault = this.vaultStatus?.();
+    const vaultNotice = vault && vault !== "unlocked" ? { vault } : {};
     return this.allowed(caller).flatMap(name => {
       const profile = this.profiles.get(name);
-      return profile ? [{ name, ...profile.describe(caller) }] : [];
+      return profile ? [{ name, ...profile.describe(caller), ...vaultNotice }] : [];
     });
   }
 

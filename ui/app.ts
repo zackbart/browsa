@@ -7,7 +7,7 @@ const Profile = Schema.Struct({
   name: Schema.String, origin: Schema.String, trusted: Schema.Array(Schema.String), state: Schema.String, session: Schema.String,
   notice: Schema.String, blocked: Schema.Boolean, control: Schema.String, owner: Schema.String, grants: Schema.Array(Schema.String),
 });
-const Dashboard = Schema.Struct({ owner: Schema.String, profiles: Schema.Array(Profile), demo: Schema.Boolean });
+const Dashboard = Schema.Struct({ owner: Schema.String, profiles: Schema.Array(Profile), demo: Schema.Boolean, vault: Schema.optional(Schema.String) });
 const Message = UiSchema.TaggedEnum({
   Updated: { data: Dashboard, selected: Schema.String },
   Failed: { reason: Schema.String },
@@ -77,6 +77,8 @@ const App = Html.component({
     return h.main.class(active && "wide").children(
       h.header.children(
         h.h1.children(h.span.class("logo").attr("aria-hidden","true"), "Browsa"),
+        m.data.vault && m.data.vault !== "unlocked" && h.span.class("vault").attr("role","status").children(
+          m.data.vault === "locked" ? "Vault locked" : m.data.vault === "offline" ? "Vault offline" : "Vault unknown"),
         h.button.class("add").attr("aria-label","New profile").attr("title","New profile").on("click",panel("create")).children("+"),
       ),
       m.error && !m.panel && h.p.class("error").attr("role","alert").children(m.error),

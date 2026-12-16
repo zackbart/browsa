@@ -334,6 +334,10 @@ process.exit(1);
 import { appendFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 const args = process.argv.slice(2);
+if (args[0] === "status" && args[1] === "--json") {
+  process.stdout.write('{"status":{"unlocked":true}}');
+  process.exit(0);
+}
 appendFileSync(${JSON.stringify(cliLogPath)}, JSON.stringify({
   args: args.slice(0, 4),
   noUi: process.env.DEADBOLT_NO_UI,
@@ -447,7 +451,7 @@ process.exit(res.status ?? 1);
 
   assert.deepEqual(
     await resolveWithWait({ ...owner, origin, item: "acct_locked", field: "password" }),
-    { result: undefined, reason: "vault_failed" },
+    { result: undefined, reason: "vault_locked" },
   );
   assert.deepEqual(
     await resolveWithWait({ ...owner, origin, item: "acct_bad_otp", field: "otp" }),
