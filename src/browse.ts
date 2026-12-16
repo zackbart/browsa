@@ -12,6 +12,54 @@ import type { Step, TabCommand, Wait } from "./tab.ts";
 
 export class PreInputError extends Error {}
 export class TabClosedError extends Error {}
+export class DialogOpenError extends Error {}
+
+export function readSelectedText() {
+  let active: Element | null = document.activeElement;
+  while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
+  if (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) {
+    if (active instanceof HTMLInputElement && active.type.toLowerCase() === "password") return "";
+    const start = active.selectionStart;
+    const end = active.selectionEnd;
+    if (start !== null && end !== null && end > start) return active.value.slice(start, end);
+  }
+  return window.getSelection()?.toString() ?? "";
+}
+
+type CdpKey = {
+  key: string;
+  code: string;
+  keyCode: number;
+  modifiers?: number;
+  text?: string;
+  commands?: string[];
+};
+
+const cdpKeys: Record<string, CdpKey> = {
+  Backspace: { key: "Backspace", code: "Backspace", keyCode: 8 },
+  Delete: { key: "Delete", code: "Delete", keyCode: 46 },
+  Tab: { key: "Tab", code: "Tab", keyCode: 9 },
+  "Shift+Tab": { key: "Tab", code: "Tab", keyCode: 9, modifiers: 8 },
+  Enter: { key: "Enter", code: "Enter", keyCode: 13, text: "\r" },
+  Escape: { key: "Escape", code: "Escape", keyCode: 27 },
+  ArrowLeft: { key: "ArrowLeft", code: "ArrowLeft", keyCode: 37 },
+  ArrowUp: { key: "ArrowUp", code: "ArrowUp", keyCode: 38 },
+  ArrowRight: { key: "ArrowRight", code: "ArrowRight", keyCode: 39 },
+  ArrowDown: { key: "ArrowDown", code: "ArrowDown", keyCode: 40 },
+  Home: { key: "Home", code: "Home", keyCode: 36 },
+  End: { key: "End", code: "End", keyCode: 35 },
+  PageUp: { key: "PageUp", code: "PageUp", keyCode: 33 },
+  PageDown: { key: "PageDown", code: "PageDown", keyCode: 34 },
+  "Control+a": { key: "a", code: "KeyA", keyCode: 65, modifiers: 2, commands: ["selectAll"] },
+  "Control+c": { key: "c", code: "KeyC", keyCode: 67, modifiers: 2, commands: ["copy"] },
+  "Control+x": { key: "x", code: "KeyX", keyCode: 88, modifiers: 2, commands: ["cut"] },
+  "Control+z": { key: "z", code: "KeyZ", keyCode: 90, modifiers: 2, commands: ["undo"] },
+  "Control+Shift+z": { key: "Z", code: "KeyZ", keyCode: 90, modifiers: 10, commands: ["redo"] },
+};
+
+function mouseButtons(button: "left" | "middle" | "right" | undefined) {
+  return button === "right" ? 2 : button === "middle" ? 4 : 1;
+}
 
 const POPUP_TRIGGER_MS = 30_000;
 const POPUP_OPENING_MS = 2500;
@@ -41,6 +89,7 @@ export class BrowsePage {
   #tabNews: string[] = [];
   #moved = false;
   #paused = false;
+  #buttons = 0;
   returned = false;
   #listing = 0;
   #listed = 0;
@@ -535,26 +584,130 @@ export class BrowsePage {
     return new Picture(image.data);
   }
 
-  async frame() {
+  resetButtons() {
+    this.#buttons = 0;
+  }
+
+  get tabId() {
+    return this.#tab;
+  }
+
+  async syncCurrent() {
     await this.#current();
-    if (await this.dialog()) throw new Error("Dialog open");
+    return this.#tab;
+  }
+
+  async startScreencast(onFrame: (frame: Buffer) => void) {
+    const tab = this.#tab;
+    const stop = await this.#relay.startScreencast(tab, onFrame);
+    return { tab, stop };
+  }
+
+  async #captureJpeg() {
     const result = await this.#relay.call("screenshot", { tab: this.#tab, format: "jpeg", quality: 72 });
     const picture = result.content.find(c => c.type === "image" && c.mimeType === "image/jpeg");
     if (!picture?.data) throw new Error("Frame unavailable");
-    await this.#current();
     return Buffer.from(picture.data, "base64");
   }
 
-  async input(event: Input) {
-    const tab = this.#tab;
-    await this.#current();
-    if (this.#tab !== tab) throw new Error("The popup closed before input.");
-    switch (event.type) {
-      case "click": await this.#relay.call("click", { tab, x: event.x, y: event.y }); break;
-      case "scroll": await this.#relay.call("scroll", { tab, deltaY: event.dy }); break;
-      case "key": await this.#relay.call("press", { tab, key: event.value }); break;
-      case "text": await this.#relay.call("type", { tab, text: event.value }); break;
+  async frame(fast = false) {
+    if (fast) {
+      if (this.#paused) throw new DialogOpenError("Dialog open");
+      return this.#captureJpeg();
     }
     await this.#current();
+    if (await this.dialog()) throw new DialogOpenError("Dialog open");
+    const frame = await this.#captureJpeg();
+    await this.#current();
+    return frame;
+  }
+
+  async #readSelection(tab: number) {
+    const reply = await this.#relay.cdp(tab, "Runtime.evaluate", {
+      expression: `(${readSelectedText.toString()})()`,
+      returnByValue: true,
+    }, 2000).catch(() => undefined) as { result?: { value?: unknown } } | undefined;
+    const value = reply?.result?.value;
+    return typeof value === "string" && value ? value : undefined;
+  }
+
+  async #dispatchKey(tab: number, value: string) {
+    const spec = cdpKeys[value];
+    if (!spec) {
+      await this.#relay.call("press", { tab, key: value });
+      return;
+    }
+    const base = {
+      key: spec.key,
+      code: spec.code,
+      windowsVirtualKeyCode: spec.keyCode,
+      nativeVirtualKeyCode: spec.keyCode,
+      modifiers: spec.modifiers ?? 0,
+    };
+    await this.#relay.cdp(tab, "Input.dispatchKeyEvent", {
+      ...base,
+      type: spec.text ? "keyDown" : "rawKeyDown",
+      ...(spec.text ? { text: spec.text, unmodifiedText: spec.text } : {}),
+      ...(spec.commands ? { commands: spec.commands } : {}),
+    });
+    await this.#relay.cdp(tab, "Input.dispatchKeyEvent", { ...base, type: "keyUp" });
+  }
+
+  async input(event: Input): Promise<{ clipboard?: string } | undefined> {
+    const tab = this.#tab;
+    let clipboard: string | undefined;
+    if (event.type === "key" && (event.value === "Control+c" || event.value === "Control+x")) {
+      clipboard = await this.#readSelection(tab);
+    }
+    switch (event.type) {
+      case "move":
+        await this.#relay.cdp(tab, "Input.dispatchMouseEvent", {
+          type: "mouseMoved", x: event.x, y: event.y, buttons: this.#buttons,
+        });
+        break;
+      case "down": {
+        const button = event.button ?? "left";
+        this.#buttons |= mouseButtons(button);
+        await this.#relay.cdp(tab, "Input.dispatchMouseEvent", {
+          type: "mouseMoved", x: event.x, y: event.y, buttons: this.#buttons,
+        });
+        await this.#relay.cdp(tab, "Input.dispatchMouseEvent", {
+          type: "mousePressed", x: event.x, y: event.y, button, clickCount: event.clickCount ?? 1, buttons: this.#buttons,
+        });
+        break;
+      }
+      case "up": {
+        const button = event.button ?? "left";
+        this.#buttons &= ~mouseButtons(button);
+        await this.#relay.cdp(tab, "Input.dispatchMouseEvent", {
+          type: "mouseReleased", x: event.x, y: event.y, button, clickCount: event.clickCount ?? 1, buttons: this.#buttons,
+        });
+        break;
+      }
+      case "click": {
+        const button = event.button ?? "left";
+        const clickCount = event.clickCount ?? 1;
+        await this.#relay.cdp(tab, "Input.dispatchMouseEvent", { type: "mouseMoved", x: event.x, y: event.y });
+        await this.#relay.cdp(tab, "Input.dispatchMouseEvent", {
+          type: "mousePressed", x: event.x, y: event.y, button, clickCount, buttons: mouseButtons(button),
+        });
+        await this.#relay.cdp(tab, "Input.dispatchMouseEvent", {
+          type: "mouseReleased", x: event.x, y: event.y, button, clickCount, buttons: 0,
+        });
+        break;
+      }
+      case "scroll":
+        await this.#relay.cdp(tab, "Input.dispatchMouseEvent", {
+          type: "mouseWheel", x: event.x, y: event.y, deltaX: event.dx ?? 0, deltaY: event.dy,
+        });
+        break;
+      case "key":
+        await this.#dispatchKey(tab, event.value);
+        break;
+      case "text":
+        await this.#relay.cdp(tab, "Input.insertText", { text: event.value });
+        break;
+    }
+    return clipboard ? { clipboard } : undefined;
   }
 }

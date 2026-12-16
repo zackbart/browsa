@@ -12,17 +12,18 @@ Page JavaScript only observes. Never set DOM values, script clicks, synthesize e
 
 - [x] Helium via Browse/MCP: open and restricted profiles, agent tabs, real inputs, stale-ref guards, takeover/revocation aborts, grants across MCP and `/files/*`.
 - [x] Scoped Deadbolt `secret` fill on top-level refs: `agents` rules, origin/field/form checks, recent-secret redaction, `--watch` reconnects.
-- [x] Durability: restarts keep cookies and sanitized paths; SIGKILL recovers without replay.
+- [x] Durability: restarts keep persistent and session cookies (`restore_on_startup: 1`) and sanitized paths; SIGKILL recovers without replay.
 - [x] Exclusive leases, live reattach, safe `profiles` metadata, 30m challenge/handback hold. Disk transfers (staged UUID uploads, metadata-only `download:{ref}`), cross-profile isolation.
-- [x] Deployed slim image (3.2 → 1.3 GB) matching `61c72d5`. Profiles and grants kept. Old host stopped for rollback. Helium passed 21 offline and 1 public check. Access gates and OAuth discovery verified.
+- [x] Deployed slim image (3.2 → 1.3 GB, `61c72d5`); profiles/grants kept, Helium/Access/OAuth verified.
 - [x] Popups: one your action opens becomes current. Its opener returns on close. Only observation retries (5s) during redirects. Popups stop the batch. Several or untrusted are announced.
 - [x] Readiness: bounded waits for blank shells, busy regions, loading/status text, empty tables and sparse empty states (provisional 5s; sidebars ignored). `loading` never proves absence. `maxChars` 1000–24000.
 - [x] Sign-in verdicts: weak or conflicting evidence is `uncertain`.
 - [x] `screenshot`, `dialog` and document status: re-read after tab switches and late navigation. HTTP ≥400 never verifies `expect`.
 - [x] Blind trials (earlier candidate): 12/12 twice, no duplicate writes.
-- [x] All 3 SaaS reads passed on `2391bb3`. SSO needed a re-read and one page looked empty. Fixes tested offline. Google passed earlier.
+- [x] All 3 SaaS reads and Google passed (`2391bb3`); SSO/empty-page fixes tested offline.
 - [x] Offline T3 on `2391bb3` passed popup, board and chart checks via stdio.
-- [x] T3 OAuth on three hosts and Eve via a scoped service token each found four tools and listed granted profiles.
+- [x] T3 OAuth on three hosts and Eve service token each listed tools and granted profiles.
+- [x] Dashboard: WS CDP screencast & input (copy/cut/paste/undo) on takeover including secret screens; agent mode hides secret previews.
 - [ ] **Next proof**: the popup-return and false-empty fixes on real sites.
 - [ ] Test OAuth revocation with a disposable client.
 

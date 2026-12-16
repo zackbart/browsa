@@ -1,11 +1,17 @@
 import { lookup } from "node:dns/promises";
 import { createServer } from "node:http";
 import { connect, type Socket } from "node:net";
+import type { Duplex } from "node:stream";
 import { once } from "node:events";
 import ipaddr from "ipaddr.js";
 
 const blockedSuffixes = [".invalid", ".local", ".internal", ".localhost", ".arpa"];
 const domainPattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
+
+export type RelayTunnel = {
+  target: string;
+  handle: (client: Duplex, head: Buffer) => void;
+};
 
 export function publicAddress(address: string) {
   return ipaddr.process(address).range() === "unicast";
@@ -51,7 +57,7 @@ function parseConnectTarget(raw: string) {
   return { host, port };
 }
 
-export async function siteProxy(sites?: ReadonlySet<string>) {
+export async function siteProxy(sites?: ReadonlySet<string>, relayTunnel?: RelayTunnel) {
   const hosts = sites ? new Map([...sites].map(site => {
     const host = new URL(site).hostname;
     return [host + ":443", host];
@@ -66,6 +72,10 @@ export async function siteProxy(sites?: ReadonlySet<string>) {
   });
   proxy.on("connect", async (req, client, head) => {
     const target = req.url ?? "";
+    if (relayTunnel && target === relayTunnel.target) {
+      relayTunnel.handle(client, head);
+      return;
+    }
     const reject = (reason: keyof typeof failures) => {
       failures[reason]++;
       client.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");

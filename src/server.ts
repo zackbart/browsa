@@ -6,7 +6,9 @@ import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { type Gate } from "./access.ts";
 import { MAX_FILE_BYTES, safeDownloadName, safeUploadName } from "./files.ts";
-import { inputEvent } from "./profile.ts";
+import { DialogOpenError } from "./browse.ts";
+import { inputEvent, SecretFrameError } from "./profile.ts";
+import { acceptWebSocket } from "./ws.ts";
 import { type Registry, operation, profileName } from "./registry.ts";
 import { expectSpec } from "./state.ts";
 import { Picture } from "./screenshot.ts";
@@ -97,17 +99,18 @@ const assets = new Map([
   ["/font.woff2", ["font.woff2", "font/woff2"]],
 ]);
 
-async function body(req: IncomingMessage) {
+async function body(req: IncomingMessage, limit = 8192) {
   if (req.headers["content-type"] !== "application/json" || req.headers["x-browsa"] !== "operator") throw new Error("Bad request");
   let text = "";
   for await (const chunk of req.setEncoding("utf8")) {
     text += chunk;
-    if (text.length > 8192) throw new Error("Too large");
+    if (text.length > limit) throw new Error("Too large");
   }
   return JSON.parse(text) as unknown;
 }
 
 const input = z.strictObject({ name: profileName, control: z.uuid(), event: inputEvent });
+const streamInput = z.strictObject({ control: z.uuid(), event: inputEvent });
 
 async function dashboard(registry: Registry, owner: string, req: IncomingMessage, res: ServerResponse) {
   const url = new URL(req.url ?? "/", "http://localhost");
@@ -121,16 +124,32 @@ async function dashboard(registry: Registry, owner: string, req: IncomingMessage
     if (url.pathname === "/api/frame") {
       const profile = registry.profiles.get(url.searchParams.get("name") ?? "");
       if (!profile) return res.writeHead(404).end();
-      const frame = await profile.frame(url.searchParams.get("session") ?? "");
-      res.setHeader("Content-Type", "image/jpeg");
-      return res.end(frame);
+      try {
+        const frame = await profile.frame(url.searchParams.get("session") ?? "");
+        res.setHeader("Content-Type", "image/jpeg");
+        return res.end(frame);
+      } catch (error) {
+        if (error instanceof SecretFrameError) {
+          res.setHeader("X-Browsa-Frame", "secret");
+          return res.writeHead(423).end();
+        }
+        if (error instanceof DialogOpenError) {
+          res.setHeader("X-Browsa-Frame", "dialog");
+          return res.writeHead(409).end();
+        }
+        throw error;
+      }
     }
     if (url.pathname !== "/api/state") return res.writeHead(404).end();
   } else if (req.method === "POST" && url.pathname === "/api/input") {
-    const { name, control, event } = input.parse(await body(req));
+    const { name, control, event } = input.parse(await body(req, 131_072));
     const profile = registry.profiles.get(name);
     if (!profile) return res.writeHead(404).end();
-    await profile.input(control, event);
+    const result = await profile.input(control, event);
+    if (result?.clipboard !== undefined) {
+      res.setHeader("Content-Type", "application/json");
+      return res.end(JSON.stringify({ clipboard: result.clipboard }));
+    }
     return res.writeHead(204).end();
   } else if (req.method === "POST" && url.pathname === "/api/change") {
     await registry.change(operation.parse(await body(req)));
@@ -226,6 +245,81 @@ export async function serve(registry: Registry, gate: Gate, ports = { mcp: 0, da
         res.writeHead(error instanceof z.ZodError ? 400 : 409).end();
       });
     });
+    if (scope === "dashboard") {
+      server.on("upgrade", (req, socket, head) => {
+        const reject = (code: number) => {
+          socket.end(`HTTP/1.1 ${code} Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+        };
+        void (async () => {
+          const url = new URL(req.url ?? "/", "http://localhost");
+          if (url.pathname !== "/api/stream") return reject(404);
+          const caller = await gate(req, "dashboard");
+          if (!caller) return reject(401);
+          const profile = registry.profiles.get(url.searchParams.get("name") ?? "");
+          const session = url.searchParams.get("session") ?? "";
+          if (!profile || !session || profile.session !== session) return reject(404);
+          const ws = acceptWebSocket(req, socket, head, 131_072);
+          if (!ws) return reject(400);
+          let queuedFrame: Buffer | undefined;
+          const pushFrame = (frame: Buffer) => {
+            if (ws.closed) return;
+            if (ws.bufferedBytes() > 262_144) {
+              queuedFrame = frame;
+              return;
+            }
+            queuedFrame = undefined;
+            ws.sendBinary(frame);
+          };
+          ws.onDrain(() => {
+            if (queuedFrame && !ws.closed && ws.bufferedBytes() <= 262_144) {
+              const frame = queuedFrame;
+              queuedFrame = undefined;
+              ws.sendBinary(frame);
+            }
+          });
+          let unsubscribe: (() => void) | undefined;
+          try {
+            unsubscribe = profile.stream(session, {
+              onFrame: pushFrame,
+              onStatus: status => {
+                queuedFrame = undefined;
+                ws.sendText(JSON.stringify(status));
+                if (status.state === "ended") ws.close(1000);
+              },
+            });
+          } catch {
+            ws.close(1008);
+            return;
+          }
+          const ping = setInterval(() => {
+            ws.sendPing();
+          }, 25_000);
+          ping.unref();
+          ws.onMessage((opcode, data) => {
+            if (opcode !== 0x1) return;
+            let parsed: z.infer<typeof streamInput>;
+            try {
+              parsed = streamInput.parse(JSON.parse(data.toString("utf8")));
+            } catch {
+              return;
+            }
+            void profile.input(parsed.control, parsed.event).then(result => {
+              if (result?.clipboard !== undefined && !ws.closed) {
+                ws.sendText(JSON.stringify({ type: "clipboard", text: result.clipboard }));
+              }
+            }).catch(() => {
+              if (!ws.closed) ws.sendText(JSON.stringify({ type: "inputError" }));
+            });
+          });
+          ws.onClose(() => {
+            clearInterval(ping);
+            queuedFrame = undefined;
+            unsubscribe?.();
+            unsubscribe = undefined;
+          });
+        })().catch(() => reject(500));
+      });
+    }
     servers.add(server);
     server.listen(ports[scope], bind);
     await once(server, "listening");

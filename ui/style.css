@@ -35,8 +35,11 @@ i{width:7px;height:7px;border-radius:50%;background:#b8bfcd}
 .detail{padding:4px 0 18px}
 .buttons{justify-content:flex-end;gap:8px;flex-wrap:wrap}
 .detail .buttons>:first-child{margin-right:auto}
-#screen{display:block;width:100%;aspect-ratio:16/9;border-radius:6px;background:#f5f6fa}
-#screen[tabindex="0"]{cursor:crosshair}
+.stage{position:relative;width:100%;aspect-ratio:16/9;border-radius:6px;background:#f5f6fa;overflow:hidden}
+#screen{display:block;width:100%;height:100%;border-radius:6px;background:#f5f6fa;touch-action:none}
+#screen[tabindex="0"]{cursor:default}
+.stage-status{position:absolute;inset:0;display:grid;place-items:center;padding:24px;text-align:center;font-size:13px;font-weight:500;color:var(--muted);background:#f5f6fa}
+.stage-status[hidden]{display:none}
 dialog{color:inherit;padding:24px;width:min(410px,100% - 32px);border:none;border-radius:14px;box-shadow:0 12px 60px #1423491a}
 dialog::backdrop{background:#17234232}
 dialog p,.grant{margin:10px 0;overflow-wrap:anywhere}

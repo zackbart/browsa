@@ -101,8 +101,13 @@ const App = Html.component({
             active && item.blocked
               ? human && item.origin ? h.button.on("click",changed({ action: "home", name, control: item.control })).disabled(m.busy).children("Return home")
                 : h.p(item.origin ? "Page unavailable. Take control to return home." : "Page unavailable.")
-              : active && h.img.key(item.session).attrs({ id: "screen", alt: "Live browser tab",
-                tabindex: human ? "0" : "-1", "data-profile": name, "data-session": item.session, "data-control": item.control }),
+              : active && h.div.key(item.session).class("stage").children(
+                h.canvas.attrs({
+                  id: "screen", width: "1280", height: "720", role: "img", "aria-label": "Live browser tab",
+                  tabindex: human ? "0" : "-1", "data-profile": name, "data-session": item.session, "data-control": item.control,
+                }),
+                h.div.attrs({ id: "screen-status", class: "stage-status", role: "status", hidden: "" }),
+              ),
             active && human && h.p("Click the tab to type. Esc leaves." + (item.owner ? "" : " Any granted agent can claim this tab after handback.")),
           ),
         );

@@ -6,7 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { chromium, type BrowserContext } from "playwright-core";
 import { z } from "zod";
-import { BrowsePage } from "./browse.ts";
+import { BrowsePage, DialogOpenError, readSelectedText } from "./browse.ts";
 import type { ResolveSecret } from "./credentials.ts";
 import { MAX_FILE_BYTES, pruneDownloads, readDownloadBytes, safeDownloadName, stageUpload } from "./files.ts";
 import { allowedUrl, resolveTargetUrl, siteProxy } from "./network.ts";
@@ -34,12 +34,37 @@ type ViewOptions = {
 
 const playground = fileURLToPath(new URL("./playground.html", import.meta.url));
 export const demoOrigin = "https://workspace.browsa.invalid";
+export class SecretFrameError extends Error {}
+
+export type StreamStatus = {
+  type: "status";
+  state: "hidden" | "dialog" | "blocked" | "ended";
+  reason?: string;
+};
+
+export type StreamListener = {
+  onFrame: (frame: Buffer) => void;
+  onStatus: (status: StreamStatus) => void;
+};
+
 const point = { x: z.int().min(0).max(1279), y: z.int().min(0).max(719) };
+const mouseButton = z.enum(["left", "middle", "right"]);
 export const inputEvent = z.discriminatedUnion("type", [
-  z.strictObject({ type: z.literal("click"), ...point }),
-  z.strictObject({ type: z.literal("scroll"), ...point, dy: z.number().min(-2000).max(2000) }),
-  z.strictObject({ type: z.literal("text"), value: z.string().min(1).max(2048) }),
-  z.strictObject({ type: z.literal("key"), value: z.enum(["Backspace","Delete","Tab","Shift+Tab","Enter","Escape","ArrowLeft","ArrowRight","ArrowDown","ArrowUp","Home","End","Control+a"]) }),
+  z.strictObject({ type: z.literal("click"), ...point, button: mouseButton.optional(), clickCount: z.int().min(1).max(3).optional() }),
+  z.strictObject({ type: z.literal("move"), ...point }),
+  z.strictObject({ type: z.literal("down"), ...point, button: mouseButton.optional(), clickCount: z.int().min(1).max(3).optional() }),
+  z.strictObject({ type: z.literal("up"), ...point, button: mouseButton.optional(), clickCount: z.int().min(1).max(3).optional() }),
+  z.strictObject({ type: z.literal("scroll"), ...point, dx: z.number().min(-2000).max(2000).optional(), dy: z.number().min(-2000).max(2000) }),
+  z.strictObject({ type: z.literal("text"), value: z.string().min(1).max(65536) }),
+  z.strictObject({
+    type: z.literal("key"),
+    value: z.enum([
+      "Backspace", "Delete", "Tab", "Shift+Tab", "Enter", "Escape",
+      "ArrowLeft", "ArrowRight", "ArrowDown", "ArrowUp",
+      "Home", "End", "PageUp", "PageDown",
+      "Control+a", "Control+c", "Control+x", "Control+z", "Control+Shift+z",
+    ]),
+  }),
 ]);
 
 export type Input = z.infer<typeof inputEvent>;
@@ -75,6 +100,12 @@ export class Profile {
   #owner: string | undefined;
   #handoffHold = false;
   #recovery: Recovery;
+  #viewers = new Set<StreamListener>();
+  #streamGeneration = 0;
+  #stopStream: (() => Promise<void>) | undefined;
+  #latestFrame: Buffer | undefined;
+  #lastStatus: StreamStatus | undefined;
+  #inputTail: Promise<unknown> = Promise.resolve();
 
   constructor(
     directory: string,
@@ -172,6 +203,7 @@ export class Profile {
     clearTimeout(this.#expiry);
     const signal = this.#controller.signal;
     try {
+      await this.#inputTail.catch(() => {});
       this.#pending = action();
       const result = await this.#pending;
       if (!signal.aborted && this.#active) {
@@ -187,6 +219,9 @@ export class Profile {
 
   #release(context: Pick<BrowserContext, "close">) {
     if (this.#active?.context !== context) return;
+    this.#stopActiveStream();
+    this.#emitStatus({ type: "status", state: "ended" });
+    this.#viewers.clear();
     this.#active.tab.clearSecrets();
     this.#controller = new AbortController();
     this.#active = undefined;
@@ -433,6 +468,193 @@ export class Profile {
     }
   }
 
+  #emitFrame(frame: Buffer) {
+    if (this.#control) this.#latestFrame = frame;
+    this.#lastStatus = undefined;
+    for (const viewer of this.#viewers) viewer.onFrame(frame);
+  }
+
+  #emitStatus(status: StreamStatus) {
+    this.#latestFrame = undefined;
+    this.#lastStatus = status;
+    for (const viewer of this.#viewers) viewer.onStatus(status);
+  }
+
+  #stopActiveStream() {
+    this.#streamGeneration++;
+    const stop = this.#stopStream;
+    this.#stopStream = undefined;
+    this.#latestFrame = undefined;
+    if (stop) void stop().catch(() => {});
+  }
+
+  #syncStream() {
+    this.#stopActiveStream();
+    if (!this.#viewers.size) return;
+    const active = this.#active;
+    const session = active?.tab.session;
+    if (!active || !session || this.#ending) {
+      this.#emitStatus({ type: "status", state: "ended" });
+      return;
+    }
+    const generation = this.#streamGeneration;
+    if (this.#control) {
+      void this.#runHumanStream(active.tab, session, generation);
+    } else {
+      void this.#runAgentStream(active.tab, session, generation);
+    }
+  }
+
+  async #runHumanStream(tab: Tab, session: string, generation: number) {
+    const page = tab.page;
+    let stopped = false;
+    let receivedFrame = false;
+    let stopCast: (() => Promise<void>) | undefined;
+    let watchTimer: NodeJS.Timeout | undefined;
+    let firstFrameTimer: NodeJS.Timeout | undefined;
+
+    const cleanup = async () => {
+      if (stopped) return;
+      stopped = true;
+      if (watchTimer) clearInterval(watchTimer);
+      if (firstFrameTimer) clearTimeout(firstFrameTimer);
+      const fn = stopCast;
+      stopCast = undefined;
+      if (fn) await fn().catch(() => {});
+    };
+    this.#stopStream = cleanup;
+
+    const deliver = (frame: Buffer) => {
+      if (stopped || this.#streamGeneration !== generation || !this.#control) return;
+      receivedFrame = true;
+      this.#emitFrame(frame);
+    };
+
+    if (!allowedUrl(page.url(), this.sites)) {
+      this.#emitStatus({ type: "status", state: "blocked" });
+      return;
+    }
+
+    try {
+      if (page instanceof BrowsePage) {
+        let currentTab = page.tabId;
+        const attach = async () => {
+          const started = await page.startScreencast(deliver);
+          if (stopped || this.#streamGeneration !== generation) {
+            await started.stop().catch(() => {});
+            return;
+          }
+          currentTab = started.tab;
+          stopCast = started.stop;
+        };
+        await attach();
+        watchTimer = setInterval(() => {
+          if (stopped || this.#streamGeneration !== generation || !this.#control) return;
+          void page.syncCurrent().then(async nextTab => {
+            if (stopped || this.#streamGeneration !== generation || !this.#control) return;
+            if (!allowedUrl(page.url(), this.sites)) {
+              await cleanup();
+              this.#emitStatus({ type: "status", state: "blocked" });
+              return;
+            }
+            if (nextTab !== currentTab) {
+              const oldStop = stopCast;
+              stopCast = undefined;
+              if (oldStop) await oldStop().catch(() => {});
+              await attach().catch(() => {});
+            }
+          }).catch(() => {});
+        }, 1500);
+        watchTimer.unref();
+      } else {
+        const cdp = await page.context().newCDPSession(page);
+        if (stopped || this.#streamGeneration !== generation) {
+          await cdp.detach().catch(() => {});
+          return;
+        }
+        cdp.on("Page.screencastFrame", event => {
+          void cdp.send("Page.screencastFrameAck", { sessionId: event.sessionId }).catch(() => {});
+          deliver(Buffer.from(event.data, "base64"));
+        });
+        stopCast = async () => {
+          await cdp.send("Page.stopScreencast").catch(() => {});
+          await cdp.detach().catch(() => {});
+        };
+        await cdp.send("Page.startScreencast", {
+          format: "jpeg",
+          quality: 70,
+          maxWidth: 1280,
+          maxHeight: 720,
+          everyNthFrame: 1,
+        });
+      }
+      firstFrameTimer = setTimeout(() => {
+        if (stopped || receivedFrame || this.#streamGeneration !== generation || !this.#control) return;
+        void this.frame(session).then(deliver).catch(() => {});
+      }, 150);
+      firstFrameTimer.unref();
+    } catch {
+      if (stopped || this.#streamGeneration !== generation || !this.#control) return;
+      await cleanup();
+      void this.#runHumanPollFallback(session, generation);
+    }
+  }
+
+  async #runHumanPollFallback(session: string, generation: number) {
+    let stopped = false;
+    this.#stopStream = async () => { stopped = true; };
+    while (!stopped && this.#streamGeneration === generation && this.#control && this.#viewers.size) {
+      try {
+        const frame = await this.frame(session);
+        if (stopped || this.#streamGeneration !== generation || !this.#control) break;
+        this.#emitFrame(frame);
+      } catch (error) {
+        if (stopped || this.#streamGeneration !== generation) break;
+        if (error instanceof DialogOpenError) {
+          this.#emitStatus({ type: "status", state: "dialog", reason: "dialog" });
+        }
+      }
+      await delay(120).catch(() => {});
+    }
+  }
+
+  async #runAgentStream(tab: Tab, session: string, generation: number) {
+    let stopped = false;
+    this.#stopStream = async () => { stopped = true; };
+    while (!stopped && this.#streamGeneration === generation && !this.#control && this.#viewers.size) {
+      try {
+        const frame = await this.frame(session);
+        if (stopped || this.#streamGeneration !== generation || this.#control) break;
+        this.#emitFrame(frame);
+      } catch (error) {
+        if (stopped || this.#streamGeneration !== generation || this.#control) break;
+        if (error instanceof SecretFrameError) {
+          this.#emitStatus({ type: "status", state: "hidden", reason: "secret" });
+        } else if (error instanceof DialogOpenError) {
+          this.#emitStatus({ type: "status", state: "dialog", reason: "dialog" });
+        } else if (!allowedUrl(tab.page.url(), this.sites)) {
+          this.#emitStatus({ type: "status", state: "blocked" });
+        }
+      }
+      await delay(650).catch(() => {});
+    }
+  }
+
+  stream(session: string, listener: StreamListener) {
+    if (!this.#active || this.session !== session || this.#ending) throw new Error("No page");
+    this.#viewers.add(listener);
+    if (this.#control && this.#latestFrame) {
+      listener.onFrame(this.#latestFrame);
+    } else if (this.#lastStatus) {
+      listener.onStatus(this.#lastStatus);
+    }
+    if (this.#viewers.size === 1) this.#syncStream();
+    return () => {
+      this.#viewers.delete(listener);
+      if (!this.#viewers.size) this.#stopActiveStream();
+    };
+  }
+
   async take() {
     if (!this.#active || this.#control || this.#ending) throw new Error("Cannot take control");
     clearTimeout(this.#expiry);
@@ -441,16 +663,19 @@ export class Profile {
     await this.#pending?.catch(() => {});
     this.#active?.tab.invalidate();
     this.#schedule();
+    this.#syncStream();
   }
 
   handBack() {
     if (!this.#control || !this.#active || this.#pending || this.#ending) throw new Error("Busy");
+    if (this.#active.tab.page instanceof BrowsePage) this.#active.tab.page.resetButtons();
     this.#active.tab.invalidate();
     this.#active.tab.notice = "";
     this.#control = undefined;
     this.#handoffHold = true;
     this.#controller = new AbortController();
     this.#schedule();
+    this.#syncStream();
   }
 
   async home(control: string) {
@@ -458,54 +683,93 @@ export class Profile {
     if (!tab || !this.origin || !control || control !== this.#control || this.#pending || this.#ending) throw new Error("Control unavailable");
     tab.invalidate();
     try {
+      await this.#inputTail.catch(() => {});
       this.#pending = tab.page instanceof BrowsePage ? tab.page.navigate(this.origin)
         : tab.page.goto(this.origin, { waitUntil: "domcontentloaded" });
       await this.#pending;
     } finally {
       this.#pending = undefined;
       this.#schedule();
+      this.#syncStream();
     }
   }
 
   async frame(session: string) {
     const tab = this.#active?.tab;
     const page = tab?.page;
-    if (this.#fillingSecret || !tab || !page || this.session !== session || !allowedUrl(page.url(), this.sites)) {
+    if (!tab || !page || this.session !== session || !allowedUrl(page.url(), this.sites)) {
       throw new Error("No page");
     }
-    if (await tab.hasVisibleSecret()) throw new Error("Frame unavailable");
-    if (this.#fillingSecret || this.session !== session) throw new Error("Frame unavailable");
+    if (this.#control) {
+      return page instanceof BrowsePage
+        ? await page.frame(true)
+        : await page.screenshot({ type: "jpeg", quality: 72, timeout: 2500 });
+    }
+    if (this.#fillingSecret) throw new SecretFrameError("Frame unavailable");
+    if (await tab.hasVisibleSecret()) throw new SecretFrameError("Frame unavailable");
+    if (this.#fillingSecret || this.session !== session) throw new SecretFrameError("Frame unavailable");
     const frame = page instanceof BrowsePage
-      ? await page.frame()
+      ? await page.frame(false)
       : await page.screenshot({ type: "jpeg", quality: 72, timeout: 2500 });
     if (this.#fillingSecret || this.session !== session || await tab.hasVisibleSecret()) {
-      throw new Error("Frame unavailable");
+      throw new SecretFrameError("Frame unavailable");
     }
     return frame;
   }
 
-  async input(control: string, event: z.infer<typeof inputEvent>) {
+  input(control: string, event: z.infer<typeof inputEvent>): Promise<{ clipboard?: string } | undefined> {
     const page = this.#active?.tab.page;
     if (!page || !control || this.#control !== control || this.#pending || this.#ending ||
-      !allowedUrl(page.url(), this.sites)) throw new Error("Control unavailable");
-    const send = async () => {
-      if (page instanceof BrowsePage) return page.input(event);
-      switch (event.type) {
-        case "click": return page.mouse.click(event.x, event.y);
-        case "scroll":
-          await page.mouse.move(event.x, event.y);
-          return page.mouse.wheel(0, event.dy);
-        case "key": return page.keyboard.press(event.value);
-        case "text": return page.keyboard.insertText(event.value);
+      !allowedUrl(page.url(), this.sites)) {
+      return Promise.reject(new Error("Control unavailable"));
+    }
+    const run = async (): Promise<{ clipboard?: string } | undefined> => {
+      const current = this.#active?.tab.page;
+      if (!current || current !== page || this.#control !== control || this.#pending || this.#ending ||
+        !allowedUrl(current.url(), this.sites)) {
+        throw new Error("Control unavailable");
+      }
+      try {
+        if (current instanceof BrowsePage) return await current.input(event);
+        let clipboard: string | undefined;
+        if (event.type === "key" && (event.value === "Control+c" || event.value === "Control+x")) {
+          const selected = await current.evaluate(readSelectedText).catch(() => "");
+          if (selected) clipboard = selected;
+        }
+        switch (event.type) {
+          case "move":
+            await current.mouse.move(event.x, event.y);
+            break;
+          case "down":
+            await current.mouse.move(event.x, event.y);
+            await current.mouse.down({ button: event.button ?? "left", clickCount: event.clickCount ?? 1 });
+            break;
+          case "up":
+            await current.mouse.move(event.x, event.y);
+            await current.mouse.up({ button: event.button ?? "left", clickCount: event.clickCount ?? 1 });
+            break;
+          case "click":
+            await current.mouse.click(event.x, event.y, { button: event.button ?? "left", clickCount: event.clickCount ?? 1 });
+            break;
+          case "scroll":
+            await current.mouse.move(event.x, event.y);
+            await current.mouse.wheel(event.dx ?? 0, event.dy);
+            break;
+          case "key":
+            await current.keyboard.press(event.value);
+            break;
+          case "text":
+            await current.keyboard.insertText(event.value);
+            break;
+        }
+        return clipboard ? { clipboard } : undefined;
+      } finally {
+        this.#schedule();
       }
     };
-    try {
-      this.#pending = send();
-      await this.#pending;
-    } finally {
-      this.#pending = undefined;
-      this.#schedule();
-    }
+    const next = this.#inputTail.catch(() => {}).then(run);
+    this.#inputTail = next.catch(() => {});
+    return next;
   }
 
   end() {
@@ -515,8 +779,12 @@ export class Profile {
   async #shutdown() {
     this.#controller.abort();
     clearTimeout(this.#expiry);
+    this.#stopActiveStream();
+    this.#emitStatus({ type: "status", state: "ended" });
+    this.#viewers.clear();
     try {
       await this.#pending?.catch(() => {});
+      await this.#inputTail.catch(() => {});
       this.#active?.tab.clearSecrets();
       await this.#active?.context.close();
     } finally {

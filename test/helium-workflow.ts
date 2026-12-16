@@ -388,9 +388,28 @@ test("Helium MCP secret fill, cross-site refusal, genuine >32 KiB files, contain
     assert.match(laterVerify.view ?? "", /\[redacted\]/);
     await assert.rejects(workProfile.frame(session));
 
-    const verifyBtn = findRef(laterVerify.view!, /^(\d+\.\d+) button Verify/m);
+    await workProfile.take();
+    assert.equal((await workProfile.frame(session)).readUInt16BE(), 0xffd8);
+    const streamFrames: Buffer[] = [];
+    const unsubscribe = workProfile.stream(session, {
+      onFrame: frame => streamFrames.push(frame),
+      onStatus: () => {},
+    });
+    for (let i = 0; i < 40 && !streamFrames.length; i++) await new Promise(r => setTimeout(r, 50));
+    unsubscribe();
+    assert.ok(streamFrames.length > 0);
+    assert.equal(streamFrames[0]!.readUInt16BE(), 0xffd8);
+    const takeControl = workProfile.status().control;
+    const pasteCheck = await workProfile.input(takeControl, { type: "move", x: 100, y: 100 });
+    assert.equal(pasteCheck, undefined);
+    workProfile.handBack();
+    await assert.rejects(workProfile.frame(session));
+    const resumedVerify = (await call("open", { profile: "work", resume: true, session })).result!;
+    assert.equal(resumedVerify.recovered, "live");
+
+    const verifyBtn = findRef(resumedVerify.view!, /^(\d+\.\d+) button Verify/m);
     const account = (await call("run", {
-      session, revision: laterVerify.revision,
+      session, revision: resumedVerify.revision,
       steps: [{ action: "click", ref: verifyBtn }],
       expect: { signedIn: true, path: "/account", text: "Account #9042 Balance $128.50" },
     })).result!;
@@ -488,6 +507,10 @@ test("Helium MCP secret fill, cross-site refusal, genuine >32 KiB files, contain
     assert.equal(oldTabHits, 1);
 
     await call("close", { session });
+    const prefs = JSON.parse(await readFile(join(dataDir, "profiles", "work", "helium", "Default", "Preferences"), "utf8")) as {
+      session?: { restore_on_startup?: number };
+    };
+    assert.equal(prefs.session?.restore_on_startup, 1);
     if (phase === "login") {
       await writeFile(join(workDir, "phase1-done.json"), JSON.stringify({ loginPosts, otpPosts, oldTabHits }));
       return;

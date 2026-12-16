@@ -2,15 +2,18 @@ import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import type { Duplex } from "node:stream";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import { siteProxy } from "./network.ts";
+import { acceptRawWebSocket, connectWebSocket, type WebSocketPeer } from "./ws.ts";
 
 const ports = new Set([19988, 19990, 19991, 19992, 19993, 19994, 19995, 19996, 19997]);
 const run = promisify(execFile);
 const binary = "/opt/browse/bin/browse";
+const MUX_ID_BASE = 1_000_000_000;
 
 async function stop(child: ChildProcess) {
   const pid = child.pid;
@@ -46,8 +49,11 @@ async function configureDownloads(profileDir: string, downloadsDir: string) {
     ? prefs.download as Record<string, unknown> : {};
   const existingSavefile = prefs.savefile && typeof prefs.savefile === "object" && !Array.isArray(prefs.savefile)
     ? prefs.savefile as Record<string, unknown> : {};
+  const existingSession = prefs.session && typeof prefs.session === "object" && !Array.isArray(prefs.session)
+    ? prefs.session as Record<string, unknown> : {};
   prefs.download = { ...existingDownload, default_directory: downloadsDir, prompt_for_download: false };
   prefs.savefile = { ...existingSavefile, default_directory: downloadsDir };
+  prefs.session = { ...existingSession, restore_on_startup: 1 };
   await writeFile(prefsPath, JSON.stringify(prefs), { mode: 0o600 });
 }
 
@@ -77,6 +83,21 @@ type Reply = {
   isError?: boolean;
 };
 
+type MuxMessage = {
+  id?: unknown;
+  result?: unknown;
+  error?: unknown;
+  method?: unknown;
+  params?: {
+    tabId?: unknown;
+    method?: unknown;
+    params?: {
+      data?: unknown;
+      sessionId?: unknown;
+    };
+  };
+};
+
 export async function launchRelay(
   directory: string,
   sites: ReadonlySet<string> | undefined,
@@ -94,15 +115,105 @@ export async function launchRelay(
   let proxy: Awaited<ReturnType<typeof siteProxy>> | undefined;
   let closing: Promise<void> | undefined;
   let token: string | undefined;
+  let extPeer: WebSocketPeer | undefined;
+  let muxId = MUX_ID_BASE;
+  let usedMux = false;
+  const muxPending = new Map<number, {
+    resolve: (value: unknown) => void;
+    reject: (error: Error) => void;
+    timer: NodeJS.Timeout;
+  }>();
+  const screencasts = new Map<number, (frame: Buffer) => void>();
+  const draining = new Map<number, NodeJS.Timeout>();
+
+  function failMuxPending(message: string) {
+    for (const [id, entry] of muxPending) {
+      clearTimeout(entry.timer);
+      muxPending.delete(id);
+      entry.reject(new Error(message));
+    }
+  }
+
+  function sendMuxFireAndForget(tabId: number, method: string, params: Record<string, unknown>) {
+    if (!extPeer || extPeer.closed) return;
+    const id = muxId++;
+    extPeer.sendText(JSON.stringify({ id, method: "debugger.sendCommand", params: { tabId, method, params } }));
+  }
+
+  function cdp(tabId: number, method: string, params: Record<string, unknown> = {}, timeout = 5000) {
+    if (closing || !extPeer || extPeer.closed) return Promise.reject(new Error("Relay unavailable"));
+    usedMux = true;
+    const id = muxId++;
+    return new Promise<unknown>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        muxPending.delete(id);
+        reject(new Error("CDP command timed out"));
+      }, timeout);
+      muxPending.set(id, { resolve, reject, timer });
+      const sent = extPeer!.sendText(JSON.stringify({
+        id,
+        method: "debugger.sendCommand",
+        params: { tabId, method, params },
+      }));
+      if (!sent) {
+        clearTimeout(timer);
+        muxPending.delete(id);
+        reject(new Error("Relay unavailable"));
+      }
+    });
+  }
+
+  async function startScreencast(tabId: number, onFrame: (frame: Buffer) => void) {
+    const existingDrain = draining.get(tabId);
+    if (existingDrain) {
+      clearTimeout(existingDrain);
+      draining.delete(tabId);
+    }
+    screencasts.set(tabId, onFrame);
+    try {
+      await cdp(tabId, "Page.startScreencast", {
+        format: "jpeg",
+        quality: 70,
+        maxWidth: 1280,
+        maxHeight: 720,
+        everyNthFrame: 1,
+      });
+    } catch (error) {
+      if (screencasts.get(tabId) === onFrame) screencasts.delete(tabId);
+      throw error;
+    }
+    return async () => {
+      if (screencasts.get(tabId) !== onFrame) return;
+      screencasts.delete(tabId);
+      const prev = draining.get(tabId);
+      if (prev) clearTimeout(prev);
+      const drainTimer = setTimeout(() => {
+        draining.delete(tabId);
+      }, 1500);
+      drainTimer.unref();
+      draining.set(tabId, drainTimer);
+      await cdp(tabId, "Page.stopScreencast", {}, 2000).catch(() => {});
+    };
+  }
+
   const context = {
     call,
+    cdp,
+    startScreencast,
     close,
     get downloads() { return downloads; },
     get uploads() { return uploads; },
     diagnostics: () => proxy?.diagnostics(),
     isClosed: () => !!closing,
   };
+
   async function shutdown() {
+    failMuxPending("Relay closed");
+    screencasts.clear();
+    for (const timer of draining.values()) clearTimeout(timer);
+    draining.clear();
+    extPeer?.close();
+    extPeer = undefined;
     try {
       await Promise.allSettled(children.map(stop));
       proxy?.close();
@@ -135,6 +246,97 @@ export async function launchRelay(
     return reply;
   }
 
+  function handleExtensionTunnel(expectedOrigin: string, client: Duplex, head: Buffer) {
+    client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+    let reqBuf: Buffer<ArrayBufferLike> = head.length ? Buffer.from(head) : Buffer.alloc(0);
+    const timer = setTimeout(() => client.destroy(), 5000);
+    const deny = () => {
+      clearTimeout(timer);
+      client.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    };
+    const onReq = (chunk: Buffer) => {
+      reqBuf = reqBuf.length ? Buffer.concat([reqBuf, chunk]) : chunk;
+      if (reqBuf.length > 16384) return deny();
+      const sep = reqBuf.indexOf("\r\n\r\n");
+      if (sep === -1) return;
+      client.off("data", onReq);
+      clearTimeout(timer);
+      const headerText = reqBuf.subarray(0, sep).toString("utf8");
+      const rest = reqBuf.subarray(sep + 4);
+      const lines = headerText.split("\r\n");
+      const headers: Record<string, string> = {};
+      for (const line of lines.slice(1)) {
+        const idx = line.indexOf(":");
+        if (idx > 0) headers[line.slice(0, idx).trim().toLowerCase()] = line.slice(idx + 1).trim();
+      }
+      if (!lines[0]?.startsWith("GET /extension ") || headers.origin !== expectedOrigin) return deny();
+      void connectWebSocket(port, "/extension", { Origin: expectedOrigin }).then(upstream => {
+        if (client.destroyed) {
+          upstream.close();
+          return;
+        }
+        const downstream = acceptRawWebSocket(headers, rest, client);
+        if (!downstream) {
+          upstream.close();
+          deny();
+          return;
+        }
+        extPeer = downstream;
+        downstream.onMessage((opcode, data) => {
+          if (opcode === 0x1 && usedMux) {
+            const text = data.toString("utf8");
+            try {
+              const msg = JSON.parse(text) as MuxMessage;
+              if (typeof msg.id === "number" && msg.id >= MUX_ID_BASE) {
+                const entry = muxPending.get(msg.id);
+                if (entry) {
+                  clearTimeout(entry.timer);
+                  muxPending.delete(msg.id);
+                  if (msg.error !== undefined) entry.reject(new Error(String(msg.error)));
+                  else entry.resolve(msg.result);
+                }
+                return;
+              }
+              if (msg.method === "debugger.event" && msg.params?.method === "Page.screencastFrame") {
+                const tabId = msg.params.tabId;
+                if (typeof tabId === "number" && (screencasts.has(tabId) || draining.has(tabId))) {
+                  const frameSession = msg.params.params?.sessionId;
+                  if (typeof frameSession === "number") {
+                    sendMuxFireAndForget(tabId, "Page.screencastFrameAck", { sessionId: frameSession });
+                  }
+                  const listener = screencasts.get(tabId);
+                  const encoded = msg.params.params?.data;
+                  if (listener && typeof encoded === "string") {
+                    listener(Buffer.from(encoded, "base64"));
+                  }
+                  return;
+                }
+              }
+            } catch {
+              upstream.sendRaw(opcode, data);
+              return;
+            }
+          }
+          upstream.sendRaw(opcode, data);
+        });
+        upstream.onMessage((opcode, data) => {
+          downstream.sendRaw(opcode, data);
+        });
+        downstream.onClose(() => {
+          if (extPeer === downstream) {
+            extPeer = undefined;
+            failMuxPending("Extension disconnected");
+          }
+          upstream.close();
+        });
+        upstream.onClose(() => downstream.close());
+      }).catch(() => deny());
+    };
+    client.on("data", onReq);
+    client.once("close", () => clearTimeout(timer));
+    if (reqBuf.length) onReq(Buffer.alloc(0));
+  }
+
   try {
     const startup = AbortSignal.any([signal, AbortSignal.timeout(25000)]);
     folder = await mkdtemp(join(tmpdir(), "browsa-"));
@@ -147,15 +349,19 @@ export async function launchRelay(
     await cp("/opt/browse-extension", extension, { recursive: true });
     const id = createHash("sha256").update(extension).digest("hex").slice(0, 32)
       .replace(/./g, hex => String.fromCharCode(97 + parseInt(hex, 16)));
+    const extOrigin = "chrome-extension://" + id;
     const base = { HOME: folder, PATH: process.env.PATH, DISPLAY: process.env.DISPLAY, XAUTHORITY: process.env.XAUTHORITY };
     const env = {
       ...base, OPENCODE_BROWSER_HOME: home, OPENCODE_BROWSER_PORT: String(port),
-      OPENCODE_BROWSER_EXTENSION_ORIGINS: "chrome-extension://" + id,
+      OPENCODE_BROWSER_EXTENSION_ORIGINS: extOrigin,
       OPENCODE_BROWSER_AUTO_UPDATE: "off", OPENCODE_BROWSER_UPDATE_CHECK: "0",
       OPENCODE_BROWSER_FIREFOX_DISCOVERY: "0", OPENCODE_BROWSER_HUMAN_INPUT: "off",
       OPENCODE_BROWSER_IDLE_TAB_TTL_MS: "0", OPENCODE_BROWSER_TOOLS: "plain",
     };
-    proxy = await siteProxy(sites);
+    proxy = await siteProxy(sites, {
+      target: "127.0.0.1:" + port,
+      handle: (client, head) => handleExtensionTunnel(extOrigin, client, head),
+    });
     const relay = spawn(binary, ["serve"], { env, stdio: "ignore", detached: true });
     watch(relay);
     while (true) {
@@ -189,7 +395,7 @@ export async function launchRelay(
       "--user-data-dir=" + heliumDir, "--load-extension=" + extension,
       "--restore-last-session", "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
       "--disable-quic", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-      "--proxy-server=" + proxy.url, "--proxy-bypass-list=<-loopback>;ws://127.0.0.1:" + port,
+      "--proxy-server=" + proxy.url, "--proxy-bypass-list=<-loopback>",
       "--window-size=1280,720", "about:blank",
     ], { env: base, stdio: "ignore", detached: true });
     watch(browser);
