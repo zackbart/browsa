@@ -43,9 +43,14 @@ const TWO_PART_SUFFIXES = new Set([
 ]);
 
 const SHARED_HOST_SUFFIXES = new Set([
-  "amazonaws.com", "appspot.com", "azurewebsites.net", "firebaseapp.com",
-  "fly.dev", "github.io", "herokuapp.com", "netlify.app", "onrender.com",
-  "pages.dev", "railway.app", "supabase.co", "vercel.app", "web.app", "workers.dev",
+  "amazonaws.com", "appspot.com", "atlassian.net", "azurewebsites.net",
+  "blogspot.com", "cloudfront.net", "firebaseapp.com", "fly.dev", "force.com",
+  "framer.website", "gitbook.io", "github.io", "herokuapp.com", "myshopify.com",
+  "netlify.app", "notion.site", "onrender.com", "pages.dev", "r2.dev",
+  "railway.app", "salesforce.com", "sharepoint.com", "shopify.com",
+  "squarespace.com", "substack.com", "supabase.co", "ts.net", "vercel.app",
+  "web.app", "webflow.io", "wixsite.com", "wordpress.com", "workers.dev",
+  "zendesk.com",
 ]);
 
 const sharedSocket = process.env.BROWSA_SECRET_SOCKET || undefined;
@@ -86,6 +91,10 @@ function registrableSite(host: string): string | undefined {
   return lastTwo;
 }
 
+function isApexOrWww(host: string, site: string): boolean {
+  return host === site || host === "www." + site;
+}
+
 function originMatchesCandidates(origin: string, candidates: readonly string[]): boolean {
   const originHost = new URL(origin).hostname.toLowerCase().replace(/\.$/, "");
   const originSite = registrableSite(originHost);
@@ -94,7 +103,9 @@ function originMatchesCandidates(origin: string, candidates: readonly string[]):
     if (!candidateHost) continue;
     if (originHost === candidateHost) return true;
     const candidateSite = registrableSite(candidateHost);
-    if (originSite && candidateSite && originSite === candidateSite) return true;
+    if (originSite && candidateSite && isApexOrWww(candidateHost, candidateSite) && originSite === candidateSite) {
+      return true;
+    }
   }
   return false;
 }
@@ -109,35 +120,41 @@ function lookupVaultLogin(
     const result = spawnSync("deadbolt", args, {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
-      timeout: 5000,
+      timeout: 2500,
       env,
     });
     if (result.status !== 0) return { status: "vault_failed" };
     for (const line of result.stdout.split(/\r?\n/)) {
       if (!line) continue;
       const [id, label = ""] = line.split("\t");
-      if (id?.trim() === item || label.trim() === item) {
-        return { status: "found", id: id?.trim() || item, label: label.trim() };
+      if (id?.trim() === item) {
+        return { status: "found", id: item, label: label.trim() };
       }
     }
   }
   return { status: "not_found" };
 }
 
-function loginCandidates(id: string, label: string, env: NodeJS.ProcessEnv): string[] {
-  const candidates: string[] = [];
-  const urlResult = spawnSync("deadbolt", ["-v", "agents", "get", id, "url"], {
+function loginCandidates(
+  id: string,
+  label: string,
+  env: NodeJS.ProcessEnv,
+): { status: "ok"; candidates: string[] } | { status: "vault_failed" } {
+  const urlResult = spawnSync("deadbolt", ["-v", "agents", "get", id, "-f", "url"], {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "ignore"],
-    timeout: 5000,
+    timeout: 2500,
     env,
   });
+  if (urlResult.error || urlResult.signal || urlResult.status === 3 || urlResult.status === 4) {
+    return { status: "vault_failed" };
+  }
   if (urlResult.status === 0 && urlResult.stdout.trim()) {
-    candidates.push(...urlResult.stdout.trim().split(/[\s,]+/));
+    const fromUrl = urlResult.stdout.trim().split(/[\s,]+/).filter(Boolean);
+    if (fromUrl.length) return { status: "ok", candidates: fromUrl };
   }
   const firstToken = label.trim().split(/\s+/)[0];
-  if (firstToken) candidates.push(firstToken);
-  return candidates;
+  return { status: "ok", candidates: firstToken ? [firstToken] : [] };
 }
 
 function isItemRule(rule: ItemRule | VaultRule): rule is ItemRule {
@@ -215,7 +232,9 @@ function authorize(container: string | undefined, line: string, file: string) {
       const lookup = lookupVaultLogin(item, rule.tags, env);
       if (lookup.status === "vault_failed") return deny("vault_failed");
       if (lookup.status === "not_found") continue;
-      if (!originMatchesCandidates(origin, loginCandidates(lookup.id, lookup.label, env))) {
+      const candidates = loginCandidates(lookup.id, lookup.label, env);
+      if (candidates.status === "vault_failed") return deny("vault_failed");
+      if (!originMatchesCandidates(origin, candidates.candidates)) {
         sawOriginDenied = true;
         continue;
       }
@@ -239,7 +258,7 @@ function authorize(container: string | undefined, line: string, file: string) {
     process.execPath, import.meta.filename, "deliver", id, origin,
   ], {
     stdio: "ignore",
-    timeout: 8000,
+    timeout: 6000,
     env,
   });
   if (child.status !== 0) deny("vault_failed");

@@ -104,6 +104,7 @@ if [ "$1" = "-v" ] && [ "$2" = "agents" ] && [ "$3" = "ls" ]; then
       printf '54db\tregmovies.com\tzack@example.test\n'
       printf '8e8e\tgoogle.com (zack@example.test)\tzack@example.test\n'
       printf 'a1b2\tShared App\tuser\n'
+      printf 'f450\tlogin.squarespace.com (media)\tmedia@example.test\n'
       ;;
     -t:bepresent)
       printf 'fad7\trevenuecat.com (work@example.test)\twork@example.test\n'
@@ -111,10 +112,13 @@ if [ "$1" = "-v" ] && [ "$2" = "agents" ] && [ "$3" = "ls" ]; then
   esac
   exit 0
 fi
-if [ "$1" = "-v" ] && [ "$2" = "agents" ] && [ "$3" = "get" ] && [ "$5" = "url" ]; then
+if [ "$1" = "-v" ] && [ "$2" = "agents" ] && [ "$3" = "get" ]; then
+  if [ "$5" != "-f" ] || [ "$6" != "url" ]; then exit 1; fi
+  if [ -f '${root}/get-locked' ]; then exit 3; fi
   case "$4" in
-    54db) printf 'https://www.regmovies.com/login\n' ;;
+    54db) printf 'https://regmovies.com/\n' ;;
     a1b2) printf 'https://good.vercel.app/login\n' ;;
+    f450) printf 'https://login.squarespace.com/\n' ;;
     fad7) printf 'https://app.revenuecat.com\n' ;;
     *) exit 1 ;;
   esac
@@ -160,9 +164,15 @@ exit 1
   assert.equal(await fill({ identity: "agent@example.test", profile: "personal", origin: "https://accounts.google.com", item: "8e8e", field: "password" }), password);
   assert.equal(await fill({ identity: "agent@example.test", profile: "personal", origin: "https://good.vercel.app", item: "a1b2", field: "password" }), password);
   assert.equal(await fill({ identity: "agent@example.test", profile: "personal", origin: "https://evil.vercel.app", item: "a1b2", field: "password" }), "origin_denied");
+  assert.equal(await fill({ identity: "agent@example.test", profile: "personal", origin: "https://login.squarespace.com", item: "f450", field: "password" }), password);
+  assert.equal(await fill({ identity: "agent@example.test", profile: "personal", origin: "https://attacker.squarespace.com", item: "f450", field: "password" }), "origin_denied");
   assert.equal(await fill({ identity: "agent@example.test", profile: "personal", origin: "https://evil-regmovies.com", item: "54db", field: "password" }), "origin_denied");
   assert.equal(await fill({ identity: "agent@example.test", profile: "personal", origin: "https://app.revenuecat.com", item: "fad7", field: "password" }), "rule_denied");
   assert.equal(await fill({ identity: "agent@example.test", profile: "personal", origin: "https://www.regmovies.com", item: "54db", field: "otp" }), "field_denied");
+
+  await writeFile(join(root, "get-locked"), "1");
+  assert.equal(await fill({ identity: "agent@example.test", profile: "personal", origin: "https://www.regmovies.com", item: "54db", field: "password" }), "vault_failed");
+  await rm(join(root, "get-locked"));
 
   await writeFile(join(root, "locked"), "1");
   assert.equal(await fill({ identity: "agent@example.test", profile: "personal", origin: "https://www.regmovies.com", item: "54db", field: "password" }), "vault_failed");
