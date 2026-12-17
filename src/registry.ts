@@ -4,7 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { identity } from "./access.ts";
 import { httpsOrigin, type ResolveSecret } from "./credentials.ts";
-import { Profile, demoOrigin } from "./profile.ts";
+import { Profile } from "./profile.ts";
 
 export const profileName = z.string().regex(/^[a-z][a-z0-9-]{0,47}$/);
 export const operation = z.discriminatedUnion("action", [
@@ -25,15 +25,12 @@ export class Registry {
   readonly profiles = new Map<string, Profile>();
   readonly root: string;
   readonly idleMs: number;
-  readonly demo: boolean;
   resolveSecret?: ResolveSecret;
   vaultStatus?: () => VaultState;
-  vnc?: string;
 
-  constructor(root: string, idleMs: number, demo = false) {
+  constructor(root: string, idleMs: number) {
     this.root = root;
     this.idleMs = idleMs;
-    this.demo = demo;
     this.db = new DatabaseSync(join(root, "browsa.sqlite"));
     this.db.exec(`
       PRAGMA journal_mode=WAL;
@@ -52,11 +49,9 @@ export class Registry {
     for (const row of this.db.prepare("SELECT name, origin FROM profiles").all()) {
       this.attach(String(row.name), String(row.origin));
     }
-    if (!this.profiles.size) this.create("playground", demoOrigin);
   }
 
-  attach(name: string, site: string, fixture = false) {
-    if (this.demo && site !== demoOrigin && !fixture) throw new Error("Demo only");
+  attach(name: string, site: string) {
     const trusted = site ? this.db.prepare("SELECT origin FROM trusted WHERE name = ?").all(name).map(row => String(row.origin)) : [];
     const read = this.db.prepare("SELECT path, dropped FROM resume_paths WHERE name = ? AND identity = ?");
     const write = this.db.prepare(`
@@ -64,7 +59,7 @@ export class Registry {
       ON CONFLICT(name, identity) DO UPDATE SET path = excluded.path, dropped = excluded.dropped
         WHERE path <> excluded.path OR dropped <> excluded.dropped
     `);
-    this.profiles.set(name, new Profile(join(this.root, "profiles", name), site, this.idleMs, fixture, trusted, {
+    this.profiles.set(name, new Profile(join(this.root, "profiles", name), site, this.idleMs, trusted, {
       load: caller => {
         const row = read.get(name, caller) as { path?: string; dropped?: number } | undefined;
         return { path: String(row?.path ?? (site ? "/" : "")), dropped: Boolean(row?.dropped) };
@@ -74,7 +69,6 @@ export class Registry {
   }
 
   create(name: string, site = "", trusted: string[] = []) {
-    if (this.demo && site !== demoOrigin) throw new Error("Demo only");
     if (!site && trusted.length) throw new Error("Trusted origins require a primary origin");
     this.db.exec("BEGIN");
     try {

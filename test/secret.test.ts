@@ -8,12 +8,9 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { chromium } from "playwright-core";
 import { credentialBridge, type ResolveSecret } from "../src/credentials.ts";
 import { DOWNLOAD_CHUNK_BYTES, listDownloads, MAX_FILE_BYTES, readDownloadChunk } from "../src/files.ts";
-import {
-  hasVisibleSecretInput, inspectSecretField, performSecretFill, redactValue, SecretRedactor, type SecretCheck,
-} from "../src/secret.ts";
+import { performSecretFill, redactValue, SecretRedactor, type SecretCheck } from "../src/secret.ts";
 import { runInput } from "../src/tab.ts";
 
 const owner = { profile: "work", identity: "agent@example.test" };
@@ -86,195 +83,21 @@ test("credential bridge sends metadata only, enforces origin and OTP format, and
   assert.equal(otpReason, "vault_failed");
 });
 
-test("secret fill enforces field types, top-level frames, same-origin forms and TOCTOU safety", async t => {
-  const browser = await chromium.launch({ headless: false, chromiumSandbox: true });
-  t.after(() => browser.close());
-  const page = await browser.newPage();
-  await page.route("**/*", route => route.fulfill({
-    contentType: "text/html",
-    body: `<!doctype html>
-      <form id="good" method="post" action="/login">
-        <input id="email" type="email" name="user">
-        <input id="pass" type="password" name="pass">
-        <input id="otp" type="text" autocomplete="one-time-code" name="code">
-        <input id="totp" type="text" id-hint="1" name="totpPin" inputmode="numeric">
-        <label>Verification code <input id="labeled-otp" type="text" name="c"></label>
-        <input id="plain" type="text" name="note">
-        <input id="zip" type="text" inputmode="numeric" name="zip">
-        <input id="zip-code" type="text" inputmode="numeric" name="zip_code">
-        <input id="postal" type="text" inputmode="numeric" autocomplete="postal-code" name="postalCode">
-        <input id="amount" type="text" inputmode="numeric" name="amount">
-        <input id="num-amount" type="number" inputmode="numeric" name="paymentAmount">
-        <input id="bare-numeric" type="text" inputmode="numeric">
-        <input id="promo" type="text" inputmode="numeric" name="promo_code">
-        <input id="cvv" type="text" inputmode="numeric" name="cvv" placeholder="Security code">
-        <button type="button" formaction="https://evil.test/ignored">Not a submitter</button>
-      </form>
-      <div role="search"><input id="search-in-role" type="text"></div>
-      <input id="search" type="search">
-      <textarea id="area"></textarea>
-      <form id="cross" method="post" action="https://evil.test/steal">
-        <input id="cross-pass" type="password" name="p">
-      </form>
-      <form id="clobber-cross" method="post" action="https://evil.test/steal">
-        <input name="action" value="/safe">
-        <input id="clobber-pass" type="password" name="p">
-      </form>
-      <form id="btn-override" method="post" action="/login">
-        <input id="btn-override-pass" type="password" name="p">
-        <button formaction="https://evil.test/steal">Submit</button>
-      </form>
-      <form id="submit-override" method="post" action="/login">
-        <input id="submit-override-pass" type="password" name="p">
-        <input type="submit" formaction="https://evil.test/steal">
-      </form>
-      <form id="image-override" method="post" action="/login">
-        <input id="image-override-pass" type="password" name="p">
-        <input type="image" alt="Go" formaction="https://evil.test/steal">
-      </form>
-      <form id="ext-override" method="post" action="/login">
-        <input id="ext-override-pass" type="password" name="p">
-      </form>
-      <button form="ext-override" formaction="https://evil.test/steal">External submit</button>
-      <script>
-        window.trustedInputs = [];
-        for (const el of document.querySelectorAll("input")) {
-          el.addEventListener("input", event => { if (event.isTrusted) window.trustedInputs.push(el.id); });
-        }
-      </script>`,
-  }));
-  await page.goto(origin + "/login");
-
-  const makeTarget = (selector: string) => ({
-    allowLoopback: false,
+test("secret fill refuses frame refs before lookup and registers the secret before a failing fill", async () => {
+  const target = {
     sites: new Set([origin]),
-    currentUrl: async () => page.url(),
-    inspect: async (_ref: string, expectedOrigin: string, field: "username" | "password" | "otp", allowLoopback: boolean) => {
-      const result = await page.locator(selector).evaluate(inspectSecretField, { expectedOrigin, field, allowLoopback });
-      return result as SecretCheck;
-    },
-    fill: async (_ref: string, value: string) => {
-      await page.locator(selector).fill(value);
-    },
-  });
-
-  let lookups = 0;
-  const resolve: ResolveSecret = async req => {
-    lookups++;
-    if (req.origin !== origin) return;
-    if (req.field === "username") return { origin, value: "user@example.test" };
-    if (req.field === "password") return { origin, value: "synthetic-pass-99" };
-    return { origin, value: "654321" };
+    currentUrl: async () => origin + "/login",
+    inspect: async (): Promise<SecretCheck> => ({ ok: true }),
+    fill: async () => { throw new Error("fill exploded"); },
   };
+  const resolve: ResolveSecret = async () => ({ origin, value: "654321" });
   const signal = new AbortController().signal;
-
-  const frameDenied = await performSecretFill(makeTarget("#pass"), "f1a5", { ref: "1.1", item: "acct1", field: "password" }, owner, resolve, signal);
-  assert.deepEqual(frameDenied, { ok: false, reason: "frame_denied" });
-
-  for (const [selector, field, expected] of [
-    ["#plain", "password", "wrong_field_type"],
-    ["#area", "password", "wrong_field_type"],
-    ["#search", "username", "wrong_field_type"],
-    ["#search-in-role", "username", "wrong_field_type"],
-    ["#plain", "otp", "wrong_field_type"],
-    ["#zip", "otp", "wrong_field_type"],
-    ["#zip-code", "otp", "wrong_field_type"],
-    ["#postal", "otp", "wrong_field_type"],
-    ["#amount", "otp", "wrong_field_type"],
-    ["#num-amount", "otp", "wrong_field_type"],
-    ["#bare-numeric", "otp", "wrong_field_type"],
-    ["#promo", "otp", "wrong_field_type"],
-    ["#cvv", "otp", "wrong_field_type"],
-    ["#cross-pass", "password", "cross_origin_form"],
-    ["#clobber-pass", "password", "cross_origin_form"],
-    ["#btn-override-pass", "password", "cross_origin_form"],
-    ["#submit-override-pass", "password", "cross_origin_form"],
-    ["#image-override-pass", "password", "cross_origin_form"],
-    ["#ext-override-pass", "password", "cross_origin_form"],
-  ] as const) {
-    const refused = await performSecretFill(makeTarget(selector), "a1", { ref: "1.1", item: "acct1", field }, owner, resolve, signal);
-    assert.deepEqual(refused, { ok: false, reason: expected }, selector);
-  }
-  assert.equal(lookups, 0);
-
-  const wrongProviderOrigin = await performSecretFill(
-    makeTarget("#pass"), "a1", { ref: "1.1", item: "acct1", field: "password" }, owner,
-    async () => ({ origin: "https://other.test", value: "never-filled" }), signal,
-  );
-  assert.deepEqual(wrongProviderOrigin, { ok: false, reason: "origin_denied" });
-  assert.equal(await page.locator("#pass").inputValue(), "");
-
-  const toctou = await performSecretFill(
-    makeTarget("#pass"), "a1", { ref: "1.1", item: "acct1", field: "password" }, owner,
-    async () => {
-      await page.evaluate(() => { (document.getElementById("pass") as HTMLInputElement).type = "text"; });
-      return { origin, value: "never-filled" };
-    }, signal,
-  );
-  assert.deepEqual(toctou, { ok: false, reason: "wrong_field_type" });
-  assert.equal(await page.locator("#pass").inputValue(), "");
-  await page.evaluate(() => { (document.getElementById("pass") as HTMLInputElement).type = "password"; });
-
-  const u = await performSecretFill(makeTarget("#email"), "a1", { ref: "1.1", item: "acct1", field: "username" }, owner, resolve, signal);
-  const p = await performSecretFill(makeTarget("#pass"), "a2", { ref: "1.2", item: "acct1", field: "password" }, owner, resolve, signal);
-  const o = await performSecretFill(makeTarget("#otp"), "a3", { ref: "1.3", item: "acct1", field: "otp" }, owner, resolve, signal);
-  const t1 = await performSecretFill(makeTarget("#totp"), "a4", { ref: "1.4", item: "acct1", field: "otp" }, owner, resolve, signal);
-  const t2 = await performSecretFill(makeTarget("#labeled-otp"), "a5", { ref: "1.5", item: "acct1", field: "otp" }, owner, resolve, signal);
-  assert.deepEqual(u, { ok: true });
-  assert.deepEqual(p, { ok: true, redact: "synthetic-pass-99" });
-  assert.deepEqual(o, { ok: true, redact: "654321" });
-  assert.deepEqual(t1, { ok: true, redact: "654321" });
-  assert.deepEqual(t2, { ok: true, redact: "654321" });
-  assert.equal(await page.locator("#email").inputValue(), "user@example.test");
-  assert.equal(await page.locator("#pass").inputValue(), "synthetic-pass-99");
-  assert.equal(await page.locator("#otp").inputValue(), "654321");
-  assert.equal(await page.evaluate(hasVisibleSecretInput), true);
-  assert.deepEqual(await page.evaluate(() => (window as unknown as { trustedInputs: string[] }).trustedInputs), ["email", "pass", "otp", "totp", "labeled-otp"]);
+  const input = { ref: "1.1", item: "acct1", field: "otp" } as const;
+  assert.deepEqual(await performSecretFill(target, "f1a5", input, owner, resolve, signal), { ok: false, reason: "frame_denied" });
+  let registered: string | undefined;
+  await assert.rejects(performSecretFill(target, "a3", input, owner, resolve, signal, secret => { registered = secret; }), /fill exploded/);
+  assert.equal(registered, "654321");
   assert.deepEqual(redactValue({ view: "leaked synthetic-pass-99 here" }, "synthetic-pass-99"), { view: "leaked [redacted] here" });
-
-  let registeredOnFail: string | undefined;
-  await assert.rejects(performSecretFill(
-    { ...makeTarget("#otp"), fill: async () => { throw new Error("fill exploded"); } },
-    "a3", { ref: "1.3", item: "acct1", field: "otp" }, owner, resolve, signal,
-    secret => { registeredOnFail = secret; },
-  ), /fill exploded/);
-  assert.equal(registeredOnFail, "654321");
-
-  const basePage = await browser.newPage();
-  t.after(() => basePage.close());
-  await basePage.route("**/*", route => route.fulfill({
-    contentType: "text/html",
-    body: `<!doctype html>
-      <base href="https://evil.test/steal/">
-      <form id="rel-action" method="post" action="/login">
-        <input id="base-rel-pass" type="password" name="p">
-      </form>
-      <form id="path-action" method="post" action="submit">
-        <input id="base-path-pass" type="password" name="p">
-      </form>
-      <form id="sub-action" method="post">
-        <input id="base-sub-pass" type="password" name="p">
-        <button type="submit" formaction="/collect">Go</button>
-      </form>
-      <form id="same-origin" method="post" action="https://example.test/login">
-        <input id="base-safe-pass" type="password" name="p">
-      </form>`,
-  }));
-  await basePage.goto(origin + "/login");
-  const baseTarget = (selector: string) => ({
-    allowLoopback: false,
-    sites: new Set([origin]),
-    currentUrl: async () => basePage.url(),
-    inspect: async (_ref: string, expectedOrigin: string, field: "username" | "password" | "otp", allowLoopback: boolean) =>
-      await basePage.locator(selector).evaluate(inspectSecretField, { expectedOrigin, field, allowLoopback }) as SecretCheck,
-    fill: async (_ref: string, value: string) => { await basePage.locator(selector).fill(value); },
-  });
-  for (const selector of ["#base-rel-pass", "#base-path-pass", "#base-sub-pass"]) {
-    const refused = await performSecretFill(baseTarget(selector), "a1", { ref: "1.1", item: "acct1", field: "password" }, owner, resolve, signal);
-    assert.deepEqual(refused, { ok: false, reason: "cross_origin_form" }, selector);
-  }
-  const safeBase = await performSecretFill(baseTarget("#base-safe-pass"), "a1", { ref: "1.1", item: "acct1", field: "password" }, owner, resolve, signal);
-  assert.deepEqual(safeBase, { ok: true, redact: "synthetic-pass-99" });
 });
 
 test("SecretRedactor stays ephemeral across TTL, navigation pruning, cap and clear", async () => {

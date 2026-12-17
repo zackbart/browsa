@@ -14,7 +14,7 @@ export class PreInputError extends Error {}
 export class TabClosedError extends Error {}
 export class DialogOpenError extends Error {}
 
-export function readSelectedText() {
+function readSelectedText() {
   let active: Element | null = document.activeElement;
   while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
   if (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) {
@@ -445,19 +445,18 @@ export class BrowsePage {
     });
     if (tab === undefined) return { ok: false as const, reason: "page_changed" };
     return performSecretFill({
-      allowLoopback: false,
       sites: this.#sites,
       currentUrl: async () => {
         const current = await this.#current(signal);
         if (current.tab !== tab) throw new Error("Tab closed");
         return current.url;
       },
-      inspect: async (ref, expectedOrigin, field: SecretField, allowLoopback) => {
+      inspect: async (ref, expectedOrigin, field: SecretField) => {
         const reply = await this.#relay.call("eval", {
           tab,
           ref,
           expression: inspectSecretField.toString(),
-          arg: { expectedOrigin, field, allowLoopback },
+          arg: { expectedOrigin, field },
           timeout: 4000,
         }, 6000, signal);
         const value = reply.structuredContent?.value;

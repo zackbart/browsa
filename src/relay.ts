@@ -405,7 +405,7 @@ export async function launchRelay(
     const id = createHash("sha256").update(extension).digest("hex").slice(0, 32)
       .replace(/./g, hex => String.fromCharCode(97 + parseInt(hex, 16)));
     const extOrigin = "chrome-extension://" + id;
-    const base = { HOME: folder, PATH: process.env.PATH, DISPLAY: process.env.DISPLAY, XAUTHORITY: process.env.XAUTHORITY };
+    const base = { HOME: folder, PATH: process.env.PATH, DISPLAY: process.env.DISPLAY, XAUTHORITY: process.env.XAUTHORITY, TZ: process.env.TZ };
     const env = {
       ...base, OPENCODE_BROWSER_HOME: home, OPENCODE_BROWSER_PORT: String(port),
       OPENCODE_BROWSER_EXTENSION_ORIGINS: extOrigin,
@@ -449,7 +449,7 @@ export async function launchRelay(
     const browser = spawn("/opt/helium/helium", [
       "--user-data-dir=" + heliumDir, "--load-extension=" + extension,
       "--hide-crash-restore-bubble", "--remote-debugging-pipe", "--restore-last-session", "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
-      "--disable-quic", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+      "--disable-quic", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp", "--disable-blink-features=AutomationControlled",
       "--proxy-server=" + proxy.url, "--proxy-bypass-list=<-loopback>",
       "--window-size=" + VIEWPORT.width + "," + VIEWPORT.height, "about:blank",
     ], { env: base, stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"], detached: true });

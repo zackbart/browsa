@@ -10,13 +10,13 @@ test("retry a changing first view in place without repeating navigation", async 
   let attempts = 0;
   t.mock.method(Tab.prototype, "observe", async function (this: Tab) {
     attempts++;
-    if (attempts === 1 && "getByRole" in this.page) await this.page.getByRole("button", { name: "Replace" }).click();
     if (attempts < 3) throw new Error("Page changed during observation.");
     return observe.call(this);
   });
   const result = await client.call("open");
   assert.equal(attempts, 3);
-  assert.match(result.view ?? "", /button Replacement/);
+  assert.match(result.view ?? "", /button Replace/);
+  assert.equal(f.loads("/"), 1);
 });
 
 test("a persistently unreadable page releases the profile after bounded retries", async t => {

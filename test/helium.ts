@@ -24,7 +24,6 @@ type Result = {
 };
 
 test("public sites through Helium, OpenCode Browse and Browsa MCP", async t => {
-  assert.equal(process.env.BROWSA_ENGINE, "helium");
   const root = await mkdtemp(join(tmpdir(), "public-"));
   const registry = new Registry(root, 90000);
   const identity = "test@example.test";

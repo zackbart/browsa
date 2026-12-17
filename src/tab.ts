@@ -1,22 +1,16 @@
 import { createHash, randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
-import type { Page } from "playwright-core";
 import { z } from "zod";
-import { BrowsePage, PreInputError, TabClosedError } from "./browse.ts";
+import { type BrowsePage, PreInputError, TabClosedError } from "./browse.ts";
 import type { ResolveSecret } from "./credentials.ts";
-import {
-  listDownloads, MAX_FILE_BYTES, MAX_UPLOAD_BASE64, readDownloadChunk,
-  resolveStagedUpload, snapshotDownloads, waitForNewDownload,
-  type DownloadChunk, type DownloadEntry,
-} from "./files.ts";
+import { MAX_FILE_BYTES, MAX_UPLOAD_BASE64, resolveStagedUpload, type DownloadChunk, type DownloadEntry } from "./files.ts";
 import { allowedUrl, resolveTargetUrl } from "./network.ts";
-import { blankTree, type Readiness, pageReadiness } from "./ready.ts";
+import { blankTree, type Readiness } from "./ready.ts";
 import type { NativeDialog } from "./relay.ts";
-import { type FrameScan, MAX_SCREENSHOT_BYTES, Picture, refuseSensitive, scanFrame, ScreenshotRefused } from "./screenshot.ts";
-import { hasVisibleSecretInput, inspectSecretField, performSecretFill, secretInput, SecretRedactor, type SecretCheck } from "./secret.ts";
+import { MAX_SCREENSHOT_BYTES, refuseSensitive, ScreenshotRefused } from "./screenshot.ts";
+import { secretInput, SecretRedactor } from "./secret.ts";
 import { type Expect, expectSpec, type Outcome, sanitizeResumeTarget, verificationError } from "./state.ts";
-import { type Node, type SignalContext, View, type ViewMode } from "./view.ts";
+import { type SignalContext, View, type ViewMode } from "./view.ts";
 
 export const viewMode = z.enum(["full", "controls", "changes"]);
 export const findQuery = z.string().trim().min(1).max(200);
@@ -25,6 +19,7 @@ export const maxChars = z.int().min(1000).max(24000)
 const LOADING_WAIT_MS = 2500;
 const PLACEHOLDER_MS = 5000;
 const CLICK_EFFECT_MS = 1200;
+const TURNSTILE_GRACE_MS = 8000;
 const OBSERVE_RETRY_MS = 5000;
 const RECENT_SECRET_MS = 10 * 60_000;
 const MAX_DIALOG_CHARS = 500;
@@ -151,17 +146,12 @@ function pageTitle(raw: string) {
 
 export class Tab {
   readonly session = randomUUID();
-  readonly page: Page | BrowsePage;
+  readonly page: BrowsePage;
   #generation = 0;
   #origin: string;
   #sites: ReadonlySet<string> | undefined;
-  #fixture: boolean;
-  #downloadsDir: string | undefined;
-  #uploadsDir: string | undefined;
   #view = new View();
-  #notice = "";
   #onPath: ((target: string, dropped: boolean) => void) | undefined;
-  #lastResponse: { url: string; status: number } | undefined;
   #redactor = new SecretRedactor();
   #recentSecrets = new SecretRedactor(RECENT_SECRET_MS);
   #dialog: NativeDialog | undefined;
@@ -172,6 +162,7 @@ export class Tab {
   #lastShape = "";
   #waitedFor: string | undefined;
   #settledEmpty: string | undefined;
+  #challengedAt: number | undefined;
 
   #onSecretFill = (secret: string, url: string) => {
     this.#secretArmed = true;
@@ -190,70 +181,46 @@ export class Tab {
   }
 
   get downloadsDir() {
-    return this.page instanceof BrowsePage ? this.page.downloadsDir() : this.#downloadsDir;
+    return this.page.downloadsDir();
   }
 
   get uploadsDir() {
-    return this.page instanceof BrowsePage ? this.page.uploadsDir() : this.#uploadsDir;
+    return this.page.uploadsDir();
   }
 
   async hasVisibleSecret() {
     if (!this.#secretArmed) return false;
     if (!this.trusted) return true;
     try {
-      if (this.page instanceof BrowsePage) return await this.page.hasVisibleSecret();
-      if (this.page.isClosed()) return false;
-      return await this.page.evaluate(hasVisibleSecretInput);
+      return await this.page.hasVisibleSecret();
     } catch {
       return true;
     }
   }
 
   get notice() {
-    return this.page instanceof BrowsePage ? this.page.notice : this.#notice;
+    return this.page.notice;
   }
 
   set notice(value: string) {
-    if (this.page instanceof BrowsePage) this.page.notice = value;
-    else this.#notice = value;
+    this.page.notice = value;
   }
 
   get trusted() {
     return Boolean(allowedUrl(this.page.url(), this.#sites));
   }
 
-  #httpStatus(currentUrl: string) {
-    if (this.page instanceof BrowsePage) return this.page.httpStatus;
-    return this.#lastResponse?.url === currentUrl ? this.#lastResponse.status : undefined;
-  }
-
   constructor(
-    page: Page | BrowsePage,
+    page: BrowsePage,
     origin: string,
     sites: ReadonlySet<string> | undefined,
     onPath?: (target: string, dropped: boolean) => void,
-    options?: { fixture?: boolean; downloadsDir?: string; uploadsDir?: string },
   ) {
     this.page = page;
     this.#origin = origin;
     this.#sites = sites;
     this.#onPath = onPath;
-    this.#fixture = Boolean(options?.fixture);
-    this.#downloadsDir = options?.downloadsDir;
-    this.#uploadsDir = options?.uploadsDir;
-    if (page instanceof BrowsePage) {
-      page.onNavigation = () => this.invalidate();
-      return;
-    }
-    page.on("response", response => {
-      if (response.request().isNavigationRequest() && response.frame() === page.mainFrame()) {
-        this.#lastResponse = { url: pageUrl(response.url()), status: response.status() };
-      }
-    });
-    page.on("framenavigated", frame => {
-      if (frame === page.mainFrame() && this.trusted) this.notice = "";
-      this.invalidate();
-    });
+    page.onNavigation = () => this.invalidate();
   }
 
   invalidate() {
@@ -265,36 +232,37 @@ export class Tab {
     this.#clickedFrom = undefined;
     this.#waitedFor = undefined;
     this.#settledEmpty = undefined;
+    this.#challengedAt = undefined;
   }
 
   async #readiness(signal?: AbortSignal, afterInput = this.#clickedFrom !== undefined || this.#inChallenge): Promise<Readiness> {
-    if (!this.trusted || this.page instanceof BrowsePage && this.page.paused) return;
+    if (!this.trusted || this.page.paused) return;
     try {
-      return await (this.page instanceof BrowsePage ? this.page.readiness(afterInput, signal) : this.page.evaluate(pageReadiness, afterInput));
+      while (true) {
+        const readiness = await this.page.readiness(afterInput, signal);
+        if (!readiness || !("challenge" in readiness) || readiness.challenge !== "Turnstile") {
+          this.#challengedAt = undefined;
+          return readiness;
+        }
+        this.#challengedAt ??= Date.now();
+        if (Date.now() - this.#challengedAt >= TURNSTILE_GRACE_MS) return readiness;
+        await delay(250, undefined, signal ? { signal } : {});
+      }
     } catch {
       signal?.throwIfAborted();
       return;
     }
   }
 
-  async #capture(signal?: AbortSignal): Promise<{ tree: (Node | string)[]; title: string; truncated: boolean }> {
-    if (this.page instanceof BrowsePage) return this.page.capture(signal);
-    const [tree, title] = await Promise.all([
-      this.page.ariaSnapshotJSON({ mode: "ai", ...(signal ? { signal } : {}) }),
-      this.page.title(),
-    ]);
-    return { tree: tree as (Node | string)[], title, truncated: false };
-  }
-
   async #settle(signal: AbortSignal | undefined, settled: boolean) {
     while (true) {
-      if (this.page instanceof BrowsePage) await this.page.follow(signal);
+      await this.page.follow(signal);
       if (!this.trusted) throw new Error("Outside trusted sites");
-      const dialog = this.page instanceof BrowsePage ? await this.page.dialog(signal) : undefined;
+      const dialog = await this.page.dialog(signal);
       if (dialog) return { dialog };
       const generation = this.#generation;
       const loading = await this.#readiness(signal);
-      const raw = await this.#capture(signal);
+      const raw = await this.page.capture(signal);
       signal?.throwIfAborted();
       if (generation !== this.#generation || !this.trusted) throw new Error("Page changed during observation.");
       if (loading && "challenge" in loading) {
@@ -302,7 +270,7 @@ export class Tab {
         return { ...raw, embedded: loading.challenge, loading: undefined };
       }
       const shape = createHash("sha256").update(JSON.stringify(raw.tree)).digest("base64");
-      if (this.page instanceof BrowsePage && this.page.returned) {
+      if (this.page.returned) {
         this.page.returned = false;
         this.#clickedFrom = shape;
       }
@@ -334,8 +302,8 @@ export class Tab {
     this.#dialog = dialog;
     const revision = ++this.#generation;
     const message = this.#redacted(dialog.message).replace(/[\s\p{Cc}\p{Cf}]+/gu, " ").trim();
-    const news = this.page instanceof BrowsePage ? this.page.news : "";
-    if (this.page instanceof BrowsePage) this.page.clearNews();
+    const news = this.page.news;
+    this.page.clearNews();
     const answers = dialog.type === "prompt" ? 'dialog: "dismiss"' : 'dialog: "accept" or "dismiss"';
     return {
       session: this.session,
@@ -355,18 +323,13 @@ export class Tab {
     };
   }
 
-  async #scan(signal: AbortSignal): Promise<FrameScan[]> {
-    if (this.page instanceof BrowsePage) return this.page.scan(signal);
-    return Promise.all(this.page.frames().map(frame => frame.evaluate(scanFrame)));
-  }
-
   async #screenshot(signal: AbortSignal) {
     const generation = this.#generation;
     const refuse = (error: string) => ({
       session: this.session, revision: this.#generation, error, refused: true as const, completed: 0,
     });
     const check = async () => {
-      const scans = await this.#scan(signal);
+      const scans = await this.page.scan(signal);
       signal.throwIfAborted();
       if (!this.trusted || generation !== this.#generation) {
         throw new ScreenshotRefused("Page changed. Observe again before the screenshot.");
@@ -376,9 +339,7 @@ export class Tab {
     };
     try {
       const before = await check();
-      const picture = this.page instanceof BrowsePage
-        ? await this.page.screenshot(signal)
-        : new Picture((await this.page.screenshot({ type: "jpeg", quality: 72, timeout: 2500, signal })).toString("base64"));
+      const picture = await this.page.screenshot(signal);
       const bytes = Buffer.byteLength(picture.data, "base64");
       if (bytes > MAX_SCREENSHOT_BYTES) throw new ScreenshotRefused("Screenshot refused. The image exceeds 1 MiB.");
       if (await check() !== before) throw new ScreenshotRefused("Page changed. Observe again before the screenshot.");
@@ -411,8 +372,8 @@ export class Tab {
     const current = new URL(rawUrl);
     const signals: SignalContext = {
       requestedPath: check?.requestedPath,
-      httpStatus: this.#httpStatus(meta.url),
-      challenge: this.page instanceof BrowsePage ? this.page.challenge : undefined,
+      httpStatus: this.page.httpStatus,
+      challenge: this.page.challenge,
       embedded: raw.embedded,
       truncated,
       actionError: check?.actionError,
@@ -441,8 +402,8 @@ export class Tab {
     const challengeNotice = this.#inChallenge && (raw.embedded || !this.notice)
       ? "Leave this session open. Ask the user to complete verification at https://browsa.triiq.xyz and hand back. Held for 30 minutes without polling."
       : undefined;
-    const news = this.page instanceof BrowsePage ? this.page.news : "";
-    if (this.page instanceof BrowsePage) this.page.clearNews();
+    const news = this.page.news;
+    this.page.clearNews();
     const loadingNotice = raw.loading
       ? `Page still loading (${raw.loading}). Content may be missing. Observe again or use waitFor.`
       : undefined;
@@ -470,7 +431,6 @@ export class Tab {
         const stop = () => signal?.aborted || !this.trusted || this.page.isClosed();
         if (stop() || error instanceof TabClosedError || (attempt > 1 && Date.now() >= deadline)) throw error;
         await delay(100, undefined, signal ? { signal } : {});
-        if (!(this.page instanceof BrowsePage)) await this.page.waitForLoadState("domcontentloaded", { timeout: 2500 }).catch(() => {});
         if (stop()) throw error;
       }
     }
@@ -492,28 +452,6 @@ export class Tab {
     if (!navigate || navigate === "back") return false;
     if (this.#origin) return navigate === "/";
     return Boolean(allowedUrl(navigate, this.#sites));
-  }
-
-  async #playwrightFillSecret(
-    page: Page,
-    targetRef: string,
-    input: NonNullable<Run["secret"]>,
-    owner: { identity: string; profile: string },
-    resolve: ResolveSecret,
-    signal: AbortSignal,
-  ) {
-    return performSecretFill({
-      allowLoopback: this.#fixture,
-      sites: this.#sites,
-      currentUrl: async () => page.url(),
-      inspect: async (refId, expectedOrigin, field, allowLoopback) => {
-        const result = await page.getByRef(refId).evaluate(inspectSecretField, { expectedOrigin, field, allowLoopback });
-        return result as SecretCheck;
-      },
-      fill: async (refId, value) => {
-        await page.getByRef(refId).fill(value, { signal });
-      },
-    }, targetRef, input, owner, resolve, signal, this.#onSecretFill);
   }
 
   async run(
@@ -555,18 +493,12 @@ export class Tab {
         error: "Stale reference. Observe again.", refused: true as const, completed: 0,
       };
     }
-    const stagedUploads = new Map<string, { path: string; name: string; size: number }>();
     for (const item of steps) {
-      if (item.action === "upload" && "file" in item) {
-        const dir = this.uploadsDir;
-        const staged = dir ? await resolveStagedUpload(dir, item.file) : undefined;
-        if (!staged) {
-          return {
-            session: this.session, revision: this.#generation,
-            error: "Unknown staged file. Upload it to this session first.", refused: true as const, completed: 0,
-          };
-        }
-        stagedUploads.set(item.file, staged);
+      if (item.action === "upload" && "file" in item && !await resolveStagedUpload(this.uploadsDir, item.file)) {
+        return {
+          session: this.session, revision: this.#generation,
+          error: "Unknown staged file. Upload it to this session first.", refused: true as const, completed: 0,
+        };
       }
     }
     let completed = 0;
@@ -577,7 +509,7 @@ export class Tab {
     let tabs: Awaited<ReturnType<BrowsePage["tabs"]>> | undefined;
     let file: DownloadChunk | DownloadEntry | undefined;
     let downloads: DownloadEntry[] | undefined;
-    const diagnostics = () => (diagnose && this.page instanceof BrowsePage ? { network: this.page.diagnostics() } : {});
+    const diagnostics = () => (diagnose ? { network: this.page.diagnostics() } : {});
     if (secret) {
       if (!secrets) {
         return {
@@ -587,9 +519,7 @@ export class Tab {
       }
       const targetRef = this.#view.refs.get(secret.ref)!;
       try {
-        const result = this.page instanceof BrowsePage
-          ? await this.page.fillSecret(targetRef, secret, secrets.owner, secrets.resolve, signal, this.#onSecretFill)
-          : await this.#playwrightFillSecret(this.page, targetRef, secret, secrets.owner, secrets.resolve, signal);
+        const result = await this.page.fillSecret(targetRef, secret, secrets.owner, secrets.resolve, signal, this.#onSecretFill);
         if (result.ok) {
           completed = 1;
         } else {
@@ -600,7 +530,7 @@ export class Tab {
         uncertain = true;
         error = "Secret fill failed. Inspect the page before retrying.";
       }
-    } else if (dialog && observedDialog && this.page instanceof BrowsePage) {
+    } else if (dialog && observedDialog) {
       this.#dialog = undefined;
       try {
         await this.page.answerDialog(observedDialog, dialog, signal);
@@ -612,12 +542,6 @@ export class Tab {
           : "Outcome unknown. The dialog may have been answered. Observe before continuing.";
       }
     } else if (tab) {
-      if (!(this.page instanceof BrowsePage)) {
-        return {
-          session: this.session, revision: this.#generation,
-          error: "Requires Helium.", refused: true as const, completed,
-        };
-      }
       try {
         if (tab !== "list") {
           this.#redactor.clear();
@@ -632,29 +556,14 @@ export class Tab {
       }
     } else if (download) {
       try {
-        if (this.page instanceof BrowsePage) {
-          if (download === "list") {
-            downloads = await this.page.listDownloads();
-          } else if ("ref" in download) {
-            const targetRef = this.#view.refs.get(download.ref)!;
-            file = await this.page.clickDownload(targetRef, signal);
-            completed = 1;
-          } else {
-            file = await this.page.readDownload(download.name, download.offset ?? 0);
-          }
+        if (download === "list") {
+          downloads = await this.page.listDownloads();
+        } else if ("ref" in download) {
+          const targetRef = this.#view.refs.get(download.ref)!;
+          file = await this.page.clickDownload(targetRef, signal);
+          completed = 1;
         } else {
-          if (!this.#downloadsDir) throw new PreInputError("Downloads unavailable");
-          if (download === "list") {
-            downloads = await listDownloads(this.#downloadsDir);
-          } else if ("ref" in download) {
-            const targetRef = this.#view.refs.get(download.ref)!;
-            const before = await snapshotDownloads(this.#downloadsDir);
-            await this.page.getByRef(targetRef).click({ signal });
-            file = await waitForNewDownload(this.#downloadsDir, before, signal);
-            completed = 1;
-          } else {
-            file = await readDownloadChunk(this.#downloadsDir, download.name, download.offset ?? 0);
-          }
+          file = await this.page.readDownload(download.name, download.offset ?? 0);
         }
       } catch (err) {
         if (download === "list" || (typeof download === "object" && "name" in download) || err instanceof PreInputError) {
@@ -677,12 +586,9 @@ export class Tab {
           completed: 0,
         };
       }
-      this.#lastResponse = undefined;
       this.invalidate();
       try {
-        if (this.page instanceof BrowsePage) await this.page.navigate(url?.href ?? "back", signal);
-        else if (url) await this.page.goto(url.href, { waitUntil: "domcontentloaded", signal });
-        else await this.page.goBack({ waitUntil: "domcontentloaded", signal });
+        await this.page.navigate(url?.href ?? "back", signal);
       } catch (err) {
         if (err instanceof PreInputError) refused = true;
         else uncertain = true;
@@ -709,63 +615,15 @@ export class Tab {
             error = "Page changed. Remaining actions skipped.";
             break;
           }
-          if (this.page instanceof BrowsePage) {
-            await this.page.act(item, target, signal);
-            completed++;
-            if (this.page.interrupted) {
-              if (completed < steps.length) {
-                uncertain = true;
-                error = "Batch interrupted. Inspect the page before continuing.";
-              }
-              break;
-            }
-            continue;
-          }
-          if (item.action === "scroll") {
-            if (target && item.deltaX === undefined && item.deltaY === undefined && item.to === undefined) {
-              await this.page.getByRef(target).scrollIntoViewIfNeeded({ signal });
-            } else {
-              if (target) {
-                const box = await this.page.getByRef(target).boundingBox();
-                if (box) await this.page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-              } else {
-                await this.page.mouse.move(640, 360);
-              }
-              const deltaY = item.deltaY ?? (item.to === "top" ? -4000 : item.to === "bottom" ? 4000 : 0);
-              await this.page.mouse.wheel(item.deltaX ?? 0, deltaY);
-            }
-            completed++;
-            continue;
-          }
-          const locator = this.page.getByRef(target!);
-          switch (item.action) {
-            case "upload":
-              if ("file" in item) {
-                const staged = stagedUploads.get(item.file)!;
-                const buffer = await readFile(staged.path);
-                await locator.setInputFiles({ name: staged.name, mimeType: "application/octet-stream", buffer }, { signal });
-              } else {
-                await locator.setInputFiles({ name: item.name, mimeType: "application/octet-stream", buffer: Buffer.from(item.data, "base64") }, { signal });
-              }
-              break;
-            case "fill":
-              await locator.fill(item.value, { signal });
-              break;
-            case "type":
-              await locator.click({ signal });
-              await locator.pressSequentially(item.value, { signal });
-              break;
-            case "click":
-              await locator.click({ signal });
-              break;
-            case "press":
-              await locator.press(item.key, { signal });
-              break;
-            case "select":
-              await locator.selectOption(item.value, { signal });
-              break;
-          }
+          await this.page.act(item, target, signal);
           completed++;
+          if (this.page.interrupted) {
+            if (completed < steps.length) {
+              uncertain = true;
+              error = "Batch interrupted. Inspect the page before continuing.";
+            }
+            break;
+          }
         }
       } catch (err) {
         if (err instanceof PreInputError) {
@@ -789,16 +647,13 @@ export class Tab {
         if (readiness && "challenge" in readiness) {
           uncertain = true;
           error = "Verification required. Skipped waitFor.";
-        } else if (this.page instanceof BrowsePage) {
+        } else {
           if (this.page.paused) throw new Error("Dialog open");
           await this.page.wait(waitFor, signal);
         }
-        else await this.page.getByText(waitFor.text, { exact: waitFor.exact ?? true }).first().waitFor({
-          state, timeout: waitFor.timeoutMs ?? 5000, signal,
-        });
       } catch {
         uncertain = true;
-        error = this.page instanceof BrowsePage && this.page.paused
+        error = this.page.paused
           ? "A dialog is open, so waitFor was not met. Answer the dialog first."
           : state === "hidden"
           ? "Outcome unknown. Text remained visible. Inspect before retrying."
@@ -825,7 +680,7 @@ export class Tab {
         ...(tabs ? { tabs } : {}),
         ...(file ? { file } : {}),
         ...(downloads ? { downloads } : {}),
-        ...(this.page instanceof BrowsePage && this.page.news ? { notice: this.page.news } : {}),
+        ...(this.page.news ? { notice: this.page.news } : {}),
         ...diagnostics(),
         ...(refused ? { refused: true } : {}),
         ...(uncertain ? { uncertain: true } : {}),

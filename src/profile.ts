@@ -1,16 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, rename, rm, stat, unlink } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { mkdir } from "node:fs/promises";
+import { basename } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
-import { chromium, type BrowserContext } from "playwright-core";
 import { z } from "zod";
-import { BrowsePage, DialogOpenError, readSelectedText } from "./browse.ts";
+import { BrowsePage, DialogOpenError } from "./browse.ts";
 import type { ResolveSecret } from "./credentials.ts";
-import { MAX_FILE_BYTES, pruneDownloads, readDownloadBytes, safeDownloadName, stageUpload } from "./files.ts";
-import { allowedUrl, resolveTargetUrl, siteProxy } from "./network.ts";
-import { launchRelay, VIEWPORT } from "./relay.ts";
+import { readDownloadBytes, stageUpload } from "./files.ts";
+import { allowedUrl, resolveTargetUrl } from "./network.ts";
+import { launchRelay, type Relay, VIEWPORT } from "./relay.ts";
 import { type Expect, reusablePath } from "./state.ts";
 import { Tab, type runInput } from "./tab.ts";
 import { type ViewMode } from "./view.ts";
@@ -32,8 +29,6 @@ type ViewOptions = {
   maxChars?: number | undefined;
 };
 
-const playground = fileURLToPath(new URL("./playground.html", import.meta.url));
-export const demoOrigin = "https://workspace.browsa.invalid";
 export class SecretFrameError extends Error {}
 
 export type StreamStatus = {
@@ -88,9 +83,8 @@ export class Profile {
   readonly directory: string;
   readonly origin: string;
   readonly idleMs: number;
-  readonly fixture: boolean;
   readonly sites: ReadonlySet<string> | undefined;
-  #active: { context: Pick<BrowserContext, "close">; tab: Tab } | undefined;
+  #active: { context: Relay; tab: Tab } | undefined;
   #fillingSecret = false;
   #pending: Promise<unknown> | undefined;
   #expiry: NodeJS.Timeout | undefined;
@@ -125,14 +119,12 @@ export class Profile {
     directory: string,
     origin: string,
     idleMs: number,
-    fixture: boolean,
     trusted: string[],
     recovery: Recovery,
   ) {
     this.directory = directory;
     this.origin = origin;
     this.idleMs = idleMs;
-    this.fixture = fixture;
     this.sites = origin ? new Set([origin, ...trusted]) : undefined;
     this.#recovery = recovery;
   }
@@ -231,7 +223,7 @@ export class Profile {
     }
   }
 
-  #release(context: Pick<BrowserContext, "close">) {
+  #release(context: { close: () => Promise<void> }) {
     if (this.#active?.context !== context) return;
     this.#dropQueuedMove(new Error("Control unavailable"));
     this.#dropQueuedScroll(new Error("Control unavailable"));
@@ -255,101 +247,18 @@ export class Profile {
     this.#lastStatus = undefined;
     this.#latestFrame = undefined;
     await mkdir(this.directory, { recursive: true, mode: 0o700 });
-    if (!this.fixture && this.origin !== demoOrigin && process.env.BROWSA_ENGINE === "helium") {
-      const signal = this.#controller.signal;
-      const context = await launchRelay(this.directory, this.sites, signal, closed => this.#release(closed));
-      try {
-        signal.throwIfAborted();
-        const page = await BrowsePage.open(context, url.href, this.sites, signal);
-        const tab = new Tab(page, this.origin, this.sites, this.#recordPath);
-        const result = await initialView(tab, signal, view, url.pathname);
-        if (context.isClosed()) throw new Error("Browser closed");
-        this.#active = { context, tab };
-        return result;
-      } catch (error) {
-        await context.close();
-        throw error;
-      }
-    }
-    const proxy = this.fixture ? undefined : await siteProxy(this.sites);
-    const downloadsDir = await mkdtemp(join(tmpdir(), "browsa-dl-"));
-    const uploadsDir = await mkdtemp(join(tmpdir(), "browsa-up-"));
-    let context: BrowserContext | undefined;
+    const signal = this.#controller.signal;
+    const context = await launchRelay(this.directory, this.sites, signal, closed => this.#release(closed));
     try {
-      context = await chromium.launchPersistentContext(this.directory, {
-        headless: false, chromiumSandbox: true,
-        ...(process.env.BROWSA_ENGINE === "helium" ? { executablePath: "/opt/helium/helium" } : {}),
-        handleSIGINT: false, handleSIGTERM: false,
-        serviceWorkers: "block", acceptDownloads: true, viewport: VIEWPORT,
-        ...(proxy ? { proxy: { server: proxy.url, bypass: "<-loopback>" } } : {}),
-        args: ["--disable-quic", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"],
-        env: { HOME: process.env.HOME, PATH: process.env.PATH, DISPLAY: process.env.DISPLAY, XAUTHORITY: process.env.XAUTHORITY },
-      });
-      context.on("close", () => {
-        proxy?.close();
-        void rm(downloadsDir, { recursive: true, force: true }).catch(() => {});
-        void rm(uploadsDir, { recursive: true, force: true }).catch(() => {});
-        if (context) this.#release(context);
-      });
-      context.setDefaultTimeout(2500);
-      context.setDefaultNavigationTimeout(12000);
-      const page = context.pages()[0] ?? await context.newPage();
-      page.on("download", download => {
-        void (async () => {
-          const suggested = download.suggestedFilename();
-          if (!safeDownloadName(suggested)) return download.cancel().catch(() => {});
-          const tempPath = join(downloadsDir, suggested + ".tmp");
-          const finalPath = join(downloadsDir, suggested);
-          try {
-            await download.saveAs(tempPath);
-            const info = await stat(tempPath);
-            if (info.size > MAX_FILE_BYTES) {
-              await unlink(tempPath).catch(() => {});
-              return;
-            }
-            await rename(tempPath, finalPath);
-            await pruneDownloads(downloadsDir);
-          } catch {
-            await unlink(tempPath).catch(() => {});
-          }
-        })();
-      });
-      const tab = new Tab(page, this.origin, this.sites, this.#recordPath, { fixture: this.fixture, downloadsDir, uploadsDir });
-      await context.route("**/*", async route => {
-        const request = route.request();
-        if (!allowedUrl(request.url(), this.sites)) {
-          if (!request.isNavigationRequest()) return route.abort();
-          tab.notice = "Navigation blocked. This site is outside the profile’s trusted sites.";
-          return route.fulfill({ status: 204 });
-        }
-        if (this.origin === demoOrigin) return route.fulfill({ path: playground, contentType: "text/html" });
-        if (!this.fixture) return route.continue();
-        const response = await route.fetch({ maxRedirects: 0 });
-        try {
-          if (response.status() >= 300 && response.status() < 400) {
-            const location = response.headers()["location"];
-            const targetUrl = location ? new URL(location, request.url()) : undefined;
-            if (!targetUrl || !allowedUrl(targetUrl.href, this.sites)) await route.abort();
-            else await route.fulfill({ response });
-          } else await route.fulfill({ response });
-        } finally {
-          await response.dispose();
-        }
-      });
-      await context.routeWebSocket("**/*", socket => socket.close());
-      context.on("page", popup => {
-        tab.notice = "Popup closed. This profile supports one tab. Use a same-tab flow.";
-        void popup.close().catch(() => {});
-      });
-      await page.goto(url.href, { waitUntil: "domcontentloaded" });
-      const result = await initialView(tab, this.#controller.signal, view, url.pathname);
+      signal.throwIfAborted();
+      const page = await BrowsePage.open(context, url.href, this.sites, signal);
+      const tab = new Tab(page, this.origin, this.sites, this.#recordPath);
+      const result = await initialView(tab, signal, view, url.pathname);
+      if (context.isClosed()) throw new Error("Browser closed");
       this.#active = { context, tab };
       return result;
     } catch (error) {
-      proxy?.close();
-      await context?.close();
-      await rm(downloadsDir, { recursive: true, force: true }).catch(() => {});
-      await rm(uploadsDir, { recursive: true, force: true }).catch(() => {});
+      await context.close();
       throw error;
     }
   }
@@ -519,8 +428,7 @@ export class Profile {
   }
 
   async #bringToFront() {
-    const page = this.#active?.tab.page;
-    if (page instanceof BrowsePage) await page.bringToFront();
+    await this.#active?.tab.page.bringToFront();
   }
 
   #dropQueuedScroll(error?: Error) {
@@ -579,58 +487,35 @@ export class Profile {
     }
 
     try {
-      if (page instanceof BrowsePage) {
-        let currentTab = page.tabId;
-        const attach = async () => {
-          const started = await page.startScreencast(deliver);
-          if (stopped || this.#streamGeneration !== generation) {
-            await started.stop().catch(() => {});
-            return;
-          }
-          currentTab = started.tab;
-          stopCast = started.stop;
-        };
-        await attach();
-        watchTimer = setInterval(() => {
-          if (stopped || this.#streamGeneration !== generation || !this.#control) return;
-          void page.syncCurrent().then(async nextTab => {
-            if (stopped || this.#streamGeneration !== generation || !this.#control) return;
-            if (!allowedUrl(page.url(), this.sites)) {
-              await cleanup();
-              this.#emitStatus({ type: "status", state: "blocked" });
-              return;
-            }
-            if (nextTab !== currentTab) {
-              const oldStop = stopCast;
-              stopCast = undefined;
-              if (oldStop) await oldStop().catch(() => {});
-              await attach().catch(() => {});
-            }
-          }).catch(() => {});
-        }, 1500);
-        watchTimer.unref();
-      } else {
-        const cdp = await page.context().newCDPSession(page);
+      let currentTab = page.tabId;
+      const attach = async () => {
+        const started = await page.startScreencast(deliver);
         if (stopped || this.#streamGeneration !== generation) {
-          await cdp.detach().catch(() => {});
+          await started.stop().catch(() => {});
           return;
         }
-        cdp.on("Page.screencastFrame", event => {
-          void cdp.send("Page.screencastFrameAck", { sessionId: event.sessionId }).catch(() => {});
-          deliver(Buffer.from(event.data, "base64"));
-        });
-        stopCast = async () => {
-          await cdp.send("Page.stopScreencast").catch(() => {});
-          await cdp.detach().catch(() => {});
-        };
-        await cdp.send("Page.startScreencast", {
-          format: "jpeg",
-          quality: 55,
-          maxWidth: VIEWPORT.width,
-          maxHeight: VIEWPORT.height,
-          everyNthFrame: 1,
-        });
-      }
+        currentTab = started.tab;
+        stopCast = started.stop;
+      };
+      await attach();
+      watchTimer = setInterval(() => {
+        if (stopped || this.#streamGeneration !== generation || !this.#control) return;
+        void page.syncCurrent().then(async nextTab => {
+          if (stopped || this.#streamGeneration !== generation || !this.#control) return;
+          if (!allowedUrl(page.url(), this.sites)) {
+            await cleanup();
+            this.#emitStatus({ type: "status", state: "blocked" });
+            return;
+          }
+          if (nextTab !== currentTab) {
+            const oldStop = stopCast;
+            stopCast = undefined;
+            if (oldStop) await oldStop().catch(() => {});
+            await attach().catch(() => {});
+          }
+        }).catch(() => {});
+      }, 1500);
+      watchTimer.unref();
       firstFrameTimer = setTimeout(() => {
         if (stopped || receivedFrame || this.#streamGeneration !== generation || !this.#control) return;
         void this.frame(session).then(deliver).catch(() => {});
@@ -715,7 +600,7 @@ export class Profile {
     if (!this.#control || !this.#active || this.#pending || this.#ending) throw new Error("Busy");
     this.#dropQueuedMove(new Error("Control unavailable"));
     this.#dropQueuedScroll(new Error("Control unavailable"));
-    if (this.#active.tab.page instanceof BrowsePage) this.#active.tab.page.resetButtons();
+    this.#active.tab.page.resetButtons();
     this.#active.tab.invalidate();
     this.#active.tab.notice = "";
     this.#control = undefined;
@@ -731,8 +616,7 @@ export class Profile {
     tab.invalidate();
     try {
       await this.#inputTail.catch(() => {});
-      this.#pending = tab.page instanceof BrowsePage ? tab.page.navigate(this.origin)
-        : tab.page.goto(this.origin, { waitUntil: "domcontentloaded" });
+      this.#pending = tab.page.navigate(this.origin);
       await this.#pending;
     } finally {
       this.#pending = undefined;
@@ -748,16 +632,12 @@ export class Profile {
       throw new Error("No page");
     }
     if (this.#control) {
-      return page instanceof BrowsePage
-        ? await page.frame(true)
-        : await page.screenshot({ type: "jpeg", quality: 72, timeout: 2500 });
+      return await page.frame(true);
     }
     if (this.#fillingSecret) throw new SecretFrameError("Frame unavailable");
     if (await tab.hasVisibleSecret()) throw new SecretFrameError("Frame unavailable");
     if (this.#fillingSecret || this.session !== session) throw new SecretFrameError("Frame unavailable");
-    const frame = page instanceof BrowsePage
-      ? await page.frame(false)
-      : await page.screenshot({ type: "jpeg", quality: 72, timeout: 2500 });
+    const frame = await page.frame(false);
     if (this.#fillingSecret || this.session !== session || await tab.hasVisibleSecret()) {
       throw new SecretFrameError("Frame unavailable");
     }
@@ -771,39 +651,7 @@ export class Profile {
       throw new Error("Control unavailable");
     }
     try {
-      if (current instanceof BrowsePage) return await current.input(event);
-      let clipboard: string | undefined;
-      if (event.type === "key" && (event.value === "Control+c" || event.value === "Control+x")) {
-        const selected = await current.evaluate(readSelectedText).catch(() => "");
-        if (selected) clipboard = selected;
-      }
-      switch (event.type) {
-        case "move":
-          await current.mouse.move(event.x, event.y);
-          break;
-        case "down":
-          await current.mouse.move(event.x, event.y);
-          await current.mouse.down({ button: event.button ?? "left", clickCount: event.clickCount ?? 1 });
-          break;
-        case "up":
-          await current.mouse.move(event.x, event.y);
-          await current.mouse.up({ button: event.button ?? "left", clickCount: event.clickCount ?? 1 });
-          break;
-        case "click":
-          await current.mouse.click(event.x, event.y, { button: event.button ?? "left", clickCount: event.clickCount ?? 1 });
-          break;
-        case "scroll":
-          await current.mouse.move(event.x, event.y);
-          await current.mouse.wheel(event.dx ?? 0, event.dy);
-          break;
-        case "key":
-          await current.keyboard.press(event.value);
-          break;
-        case "text":
-          await current.keyboard.insertText(event.value);
-          break;
-      }
-      return clipboard ? { clipboard } : undefined;
+      return await current.input(event);
     } finally {
       this.#schedule();
     }

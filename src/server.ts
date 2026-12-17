@@ -158,7 +158,7 @@ async function dashboard(registry: Registry, owner: string, req: IncomingMessage
   res.setHeader("Content-Type", "application/json");
   const vault = registry.vaultStatus?.();
   return res.end(JSON.stringify({
-    owner, profiles: registry.list(), demo: registry.demo, ...(vault ? { vault } : {}), ...(registry.vnc ? { vnc: registry.vnc } : {}),
+    owner, profiles: registry.list(), ...(vault ? { vault } : {}),
   }));
 }
 

@@ -59,7 +59,6 @@ async function ensureCert(dir: string) {
 }
 
 test("Helium MCP secret fill, cross-site refusal, genuine >32 KiB files, container restart cookie persistence and revocation", async t => {
-  assert.equal(process.env.BROWSA_ENGINE, "helium");
   const phase = (process.env.BROWSA_QA_PHASE ?? "all") as "all" | "login" | "restart";
   const sharedDir = process.env.BROWSA_QA_DIR;
   const workDir = sharedDir ?? await mkdtemp(join(tmpdir(), "browsa-qa-"));

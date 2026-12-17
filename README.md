@@ -14,23 +14,22 @@ Page JavaScript only observes. Never set DOM values, script clicks, synthesize e
 - [x] Scoped Deadbolt `secret` fill on top-level refs: `agents` rules, origin/field/form checks, recent-secret redaction, `--watch` reconnects.
 - [x] CDP close flushes cookies and localStorage. Session cookies restore after clean and crashed exits.
 - [x] Exclusive leases, live reattach, safe `profiles` metadata, 30m challenge/handback hold. Disk transfers (staged UUID uploads, metadata-only `download:{ref}`), cross-profile isolation.
-- [x] Slim image (`61c72d5`) deployed; grants, Access and OAuth verified.
 - [x] Popups: one your action opens becomes current. Its opener returns on close. Only observation retries (5s) during redirects. Popups stop the batch. Several or untrusted are announced.
 - [x] Readiness: bounded waits for blank shells, busy regions, loading/status text, empty tables and sparse empty states (provisional 5s; sidebars ignored). `loading` never proves absence. `maxChars` 1000–24000.
-- [x] Sign-in: embedded CAPTCHAs trigger handoff. Weak evidence is `uncertain`.
+- [x] Sign-in: embedded CAPTCHAs trigger handoff; Turnstile gets 8s to pass alone. Weak evidence is `uncertain`. `navigator.webdriver` unset and `BROWSA_TZ` on the public IP's zone, or Turnstile fails. Real Regal sign-in on `stor`: no click, survives relaunch.
 - [x] `screenshot`, `dialog` and document status: re-read after tab switches and late navigation. HTTP ≥400 never verifies `expect`.
-- [x] `2391bb3`: 3 SaaS reads, Google, offline T3 passed; earlier blind trials 12/12 twice. T3 OAuth (3 hosts) and Eve token listed tools, profiles.
+- [x] Slim image deployed. Grants, Access, T3 OAuth, Eve token verified; blind trials 12/12.
 - [x] Dashboard: WS CDP screencast & input (copy/cut/paste/undo, IME) on takeover including secret screens; agent mode hides secret previews. Contents pinned to 1280×720; clicks map 1:1.
-- [x] `compose.vnc.yaml`: tailnet noVNC 7319/VNC 5900 for real-input checks via `BROWSA_VNC_URL`. No clipboard sync.
-- [ ] **Next proof**: Regal login across relaunch, popup return and false empties.
+- [ ] **Next proof**: popup return, false empties.
+- [x] One engine: Playwright and the playground are gone. `check` drives Helium in Docker.
 - [ ] Test OAuth revocation with a disposable client.
 
 ## Limitations
 
 - Readiness and sign-in verdicts are heuristics. Empty states can be wrong after 5s. Late data without a loading signal is undetectable. Slow openers can be stale.
 - Up to 9 relays share a Linux x86-64 browser container, OS user and X display.
-- CPU rendering: animated blurs (Regal login) pin a core at ~10 fps.
-- First in-tab navigation after launch: ~11s.
+- CPU rendering, no WebGL: Regal blurs ~10 fps. Its Turnstile modal reads `signed_out`.
+- A new profile's first launch holds subresources ~11s.
 - Cookies/`localStorage` unflushed at SIGKILL may be lost.
 - `scripts/file.ts` needs the owner's Access identity: `CF_ACCESS_CLIENT_ID`/`SECRET` or `CF_ACCESS_JWT`. Transfers ≤2 MiB.
 - Redaction covers the current page or 60s. Screenshots check known secrets for 10m, except in images, canvas and closed shadow roots.
@@ -61,6 +60,6 @@ Rules bind `identity`+`profile` to `vault: "agents"` (+ `tags`, PSL/alias URL ma
 
 ## Run
 
-Linux, Node 24.12+, pinned pnpm, Xvfb, xauth, Chromium deps. `pnpm install --frozen-lockfile`, `pnpm exec playwright-core install --no-shell chromium`, `pnpm run check`, `pnpm run bench`. Sandboxed Helium uses the image, `compose.yaml` security options, read-only `test` and `scripts`, no data volume: `xvfb-run -a node --test --test-concurrency=1 test/helium-{page,popup,storage,workflow}.ts`. `helium.ts` needs internet.
+Linux x86-64, Node 24.12+, pinned pnpm, Docker. `pnpm install --frozen-lockfile`, `pnpm run check`, `pnpm run bench`. `check` builds the image and runs each `test/helium-*.ts` in its own sandboxed container (`scripts/helium-test.sh`: `compose.yaml` security options, read-only sources, no data volume). `helium.ts` needs internet and runs on request.
 
-Configure Cloudflare Access apps for dashboard (7318) and MCP (7317) via `BROWSA_ACCESS` JSON (`team`, `owner`, `dashboard`, `mcp`). Idle limits: 10m agent, 30m human/challenge/handback.
+Configure Cloudflare Access apps for dashboard (7318) and MCP (7317) via `BROWSA_ACCESS` JSON (`team`, `owner`, `dashboard`, `mcp`). Set `BROWSA_TZ` (IANA). Idle limits: 10m agent, 30m human/challenge/handback.

@@ -256,7 +256,12 @@ test("popups follow their opener and unfinished pages stay uncertain through Hel
     for (let i = 0; i < 60 && !posts.length; i++) await delay(250);
     assert.deepEqual(posts, ["/write"]);
 
-    const clicking = run(written, { steps: [click(written, "button Continue with Google")] }, true);
+    let framed = written;
+    for (let i = 0; i < 60 && !framed.view?.includes("Continue with Google"); i++) {
+      await delay(250);
+      framed = await run(framed, {});
+    }
+    const clicking = run(framed, { steps: [click(framed, "button Continue with Google")] }, true);
     await delay(300);
     await registry.change({ action: "revoke", name: "limited", identity });
     assert.match((await clicking).error ?? "", /Control changed|Unknown session/);

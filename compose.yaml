@@ -20,5 +20,6 @@ services:
       - data:/data
     environment:
       BROWSA_ACCESS: "${BROWSA_ACCESS:?Set the Cloudflare Access application settings}"
+      TZ: "${BROWSA_TZ:?Set the IANA timezone of this host's public IP}"
 volumes:
   data:

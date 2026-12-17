@@ -7,7 +7,7 @@ const Profile = Schema.Struct({
   name: Schema.String, origin: Schema.String, trusted: Schema.Array(Schema.String), state: Schema.String, session: Schema.String,
   notice: Schema.String, blocked: Schema.Boolean, control: Schema.String, owner: Schema.String, grants: Schema.Array(Schema.String),
 });
-const Dashboard = Schema.Struct({ owner: Schema.String, profiles: Schema.Array(Profile), demo: Schema.Boolean, vault: Schema.optional(Schema.String), vnc: Schema.optional(Schema.String) });
+const Dashboard = Schema.Struct({ owner: Schema.String, profiles: Schema.Array(Profile), vault: Schema.optional(Schema.String) });
 const Message = UiSchema.TaggedEnum({
   Updated: { data: Dashboard, selected: Schema.String },
   Failed: { reason: Schema.String },
@@ -65,7 +65,6 @@ const App = Html.component({
     if (!m.data) return h.p.class("loading").children(m.error || "Opening Browsa…");
     const p = m.data.profiles.find(item => item.name === m.selected);
     const name = p?.name ?? "";
-    const vnc = m.data.vnc;
     const active = !!p?.session;
     const human = p?.state === "human";
     const panel = (value: string) => Message.Panel({ value });
@@ -73,7 +72,7 @@ const App = Html.component({
       h.button.class(primary && "primary").disabled(m.busy).on("click", changed({ action: op, name })).children(label);
     const create = m.panel === "create";
     const start = m.panel === "start";
-    const site = (url: string) => !url ? "Any HTTPS" : url === "https://workspace.browsa.invalid" ? "Local demo" : new URL(url).host;
+    const site = (url: string) => !url ? "Any HTTPS" : new URL(url).host;
     const statuses: Record<string, string> = { idle: "Idle", starting: "Starting", agent: "Active", human: "You", closing: "Closing" };
     return h.main.class(active && "wide").children(
       h.header.children(
@@ -113,8 +112,7 @@ const App = Html.component({
                 }),
                 h.div.attrs({ id: "screen-status", class: "stage-status", role: "status", hidden: "" }),
               ),
-            active && human && h.p.children("Click the tab to type. Esc leaves.", item.owner ? "" : " Any granted agent can claim this tab after handback.",
-              vnc && " Site verification check? ", vnc && h.a.attrs({ href: vnc, target: "_blank", rel: "noreferrer" }).children("Open the full browser")),
+            active && human && h.p.children("Click the tab to type. Esc leaves.", item.owner ? "" : " Any granted agent can claim this tab after handback."),
           ),
         );
       })),
