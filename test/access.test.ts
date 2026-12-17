@@ -107,7 +107,6 @@ test("trusted HTTPS origins, unrestricted profiles and profile grants round-trip
   assert.deepEqual(restored.list().find(row => row.name === "docs")?.trusted, trusted);
   assert.equal(restored.list().find(row => row.name === "work")?.origin, "");
   assert.equal(restored.profiles.get("work")?.sites, undefined);
-  assert.deepEqual(restored.list().find(row => row.name === "playground")?.trusted, []);
   const described = restored.describe("docs@example.test");
   assert.deepEqual(described, [
     { name: "docs", sites: ["https://example.test", "https://assets.example.test"], state: "idle", resumable: true },

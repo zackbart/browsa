@@ -5,16 +5,16 @@
   "packageManager": "pnpm@12.23.0",
   "scripts": {
     "start": "pnpm run ui && node src/main.ts",
-    "check": "pnpm run ui && pnpm run lint && pnpm run typecheck && knip && pnpm run test",
+    "check": "pnpm run ui && pnpm run lint && pnpm run typecheck && knip && pnpm run test && pnpm run browser",
     "lint": "node scripts/check.ts && oxlint --deny-warnings",
     "typecheck": "tsc --noEmit",
-    "test": "xvfb-run -a node --test test/*.test.ts",
-    "bench": "xvfb-run -a node --test test/bench.ts",
+    "test": "node --test test/*.test.ts",
+    "browser": "sh scripts/helium-test.sh test/helium-page.ts test/helium-popup.ts test/helium-read.ts test/helium-secret.ts test/helium-session.ts test/helium-signin.ts test/helium-startup.ts test/helium-storage.ts test/helium-stream.ts test/helium-workflow.ts",
+    "bench": "sh scripts/helium-test.sh test/helium-bench.ts",
     "ui": "node scripts/ui.ts"
   },
   "devDependencies": {
     "@fontsource-variable/plus-jakarta-sans": "5.3.1",
-    "@modelcontextprotocol/client": "2.5.0",
     "@types/node": "^24.19.5",
     "esbuild": "0.28.2",
     "knip": "6.48.0",
@@ -29,7 +29,6 @@
     "effect": "4.1.7",
     "ipaddr.js": "2.5.0",
     "jose": "6.3.1",
-    "playwright-core": "1.65.2",
     "tldts": "^7.6.8",
     "zod": "4.6.7"
   },

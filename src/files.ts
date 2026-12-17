@@ -71,7 +71,7 @@ async function scanDirectory(dir: string) {
   return { files, activeTemp, oversizedTemp };
 }
 
-export async function pruneDownloads(dir: string) {
+async function pruneDownloads(dir: string) {
   const { files } = await scanDirectory(dir);
   const kept: { name: string; size: number; mtimeMs: number }[] = [];
   for (const item of files) {

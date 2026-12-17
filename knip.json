@@ -3,12 +3,7 @@
     "src/connector.ts",
     "scripts/*.ts",
     "test/*.test.ts",
-    "test/bench.ts",
-    "test/helium.ts",
-    "test/helium-page.ts",
-    "test/helium-popup.ts",
-    "test/helium-storage.ts",
-    "test/helium-workflow.ts",
+    "test/helium*.ts",
     "ui/app.ts"
   ],
   "ignoreBinaries": ["deadbolt", "openssl"],

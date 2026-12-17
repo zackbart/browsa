@@ -21,7 +21,7 @@ Page JavaScript only observes. Never set DOM values, script clicks, synthesize e
 - [x] Slim image deployed. Grants, Access, T3 OAuth, Eve token verified; blind trials 12/12.
 - [x] Dashboard: WS CDP screencast & input (copy/cut/paste/undo, IME) on takeover including secret screens; agent mode hides secret previews. Contents pinned to 1280×720; clicks map 1:1.
 - [ ] **Next proof**: popup return, false empties.
-- [ ] One engine: `check` drives Playwright Chromium, not Helium.
+- [x] One engine: Playwright and the playground are gone. `check` drives Helium in Docker.
 - [ ] Test OAuth revocation with a disposable client.
 
 ## Limitations
@@ -29,7 +29,7 @@ Page JavaScript only observes. Never set DOM values, script clicks, synthesize e
 - Readiness and sign-in verdicts are heuristics. Empty states can be wrong after 5s. Late data without a loading signal is undetectable. Slow openers can be stale.
 - Up to 9 relays share a Linux x86-64 browser container, OS user and X display.
 - CPU rendering, no WebGL: Regal blurs ~10 fps. Its Turnstile modal reads `signed_out`.
-- First in-tab navigation after launch: ~11s.
+- A new profile's first launch holds subresources ~11s.
 - Cookies/`localStorage` unflushed at SIGKILL may be lost.
 - `scripts/file.ts` needs the owner's Access identity: `CF_ACCESS_CLIENT_ID`/`SECRET` or `CF_ACCESS_JWT`. Transfers ≤2 MiB.
 - Redaction covers the current page or 60s. Screenshots check known secrets for 10m, except in images, canvas and closed shadow roots.
@@ -60,6 +60,6 @@ Rules bind `identity`+`profile` to `vault: "agents"` (+ `tags`, PSL/alias URL ma
 
 ## Run
 
-Linux, Node 24.12+, pinned pnpm, Xvfb, xauth, Chromium deps. `pnpm install --frozen-lockfile`, `pnpm exec playwright-core install --no-shell chromium`, `pnpm run check`, `pnpm run bench`. Sandboxed Helium uses the image, `compose.yaml` security options, read-only `test` and `scripts`, no data volume: `xvfb-run -a node --test --test-concurrency=1 test/helium-{page,popup,storage,workflow}.ts`. `helium.ts` needs internet.
+Linux x86-64, Node 24.12+, pinned pnpm, Docker. `pnpm install --frozen-lockfile`, `pnpm run check`, `pnpm run bench`. `check` builds the image and runs each `test/helium-*.ts` in its own sandboxed container (`scripts/helium-test.sh`: `compose.yaml` security options, read-only sources, no data volume). `helium.ts` needs internet and runs on request.
 
 Configure Cloudflare Access apps for dashboard (7318) and MCP (7317) via `BROWSA_ACCESS` JSON (`team`, `owner`, `dashboard`, `mcp`). Set `BROWSA_TZ` (IANA). Idle limits: 10m agent, 30m human/challenge/handback.

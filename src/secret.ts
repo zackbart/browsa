@@ -17,20 +17,17 @@ export type SecretCheck = {
 
 export type SecretTarget = {
   currentUrl(): Promise<string>;
-  inspect(ref: string, expectedOrigin: string, field: SecretField, allowLoopback: boolean): Promise<SecretCheck>;
+  inspect(ref: string, expectedOrigin: string, field: SecretField): Promise<SecretCheck>;
   fill(ref: string, value: string): Promise<void>;
-  allowLoopback: boolean;
   sites?: ReadonlySet<string> | undefined;
 };
 
-export function inspectSecretField(element: unknown, input: { expectedOrigin: string; field: SecretField; allowLoopback: boolean }): SecretCheck {
+export function inspectSecretField(element: unknown, input: { expectedOrigin: string; field: SecretField }): SecretCheck {
   if (window !== top) return { ok: false, reason: "frame_denied" };
   if (!element || !(element instanceof HTMLInputElement)) return { ok: false, reason: "wrong_field_type" };
   if (element.ownerDocument !== document) return { ok: false, reason: "frame_denied" };
   if (location.origin !== input.expectedOrigin) return { ok: false, reason: "origin_mismatch" };
-  if (!isSecureContext && !(input.allowLoopback && location.hostname === "127.0.0.1")) {
-    return { ok: false, reason: "insecure_context" };
-  }
+  if (!isSecureContext) return { ok: false, reason: "insecure_context" };
   if (!element.isConnected || element.disabled || element.readOnly || !element.checkVisibility() || !element.getClientRects().length) {
     return { ok: false, reason: "not_editable" };
   }
@@ -121,10 +118,10 @@ export async function performSecretFill(
   const rawUrl = await target.currentUrl();
   const url = allowedUrl(rawUrl, target.sites);
   if (!url) return { ok: false, reason: "origin_denied" };
-  if (url.protocol !== "https:" && !(target.allowLoopback && url.hostname === "127.0.0.1")) {
+  if (url.protocol !== "https:") {
     return { ok: false, reason: "insecure_context" };
   }
-  const pre = await target.inspect(targetRef, url.origin, input.field, target.allowLoopback);
+  const pre = await target.inspect(targetRef, url.origin, input.field);
   if (!pre.ok) return { ok: false, reason: pre.reason ?? "wrong_field_type" };
   signal.throwIfAborted();
   let refusal: SecretRefusal | undefined;
@@ -143,7 +140,7 @@ export async function performSecretFill(
   if (!URL.canParse(latestUrl) || new URL(latestUrl).origin !== resolved.origin) {
     return { ok: false, reason: "origin_mismatch" };
   }
-  const post = await target.inspect(targetRef, resolved.origin, input.field, target.allowLoopback);
+  const post = await target.inspect(targetRef, resolved.origin, input.field);
   if (!post.ok) return { ok: false, reason: post.reason ?? "not_editable" };
   signal.throwIfAborted();
   if (input.field !== "username") onBeforeFill?.(resolved.value, latestUrl);

@@ -72,7 +72,7 @@ const App = Html.component({
       h.button.class(primary && "primary").disabled(m.busy).on("click", changed({ action: op, name })).children(label);
     const create = m.panel === "create";
     const start = m.panel === "start";
-    const site = (url: string) => !url ? "Any HTTPS" : url === "https://workspace.browsa.invalid" ? "Local demo" : new URL(url).host;
+    const site = (url: string) => !url ? "Any HTTPS" : new URL(url).host;
     const statuses: Record<string, string> = { idle: "Idle", starting: "Starting", agent: "Active", human: "You", closing: "Closing" };
     return h.main.class(active && "wide").children(
       h.header.children(

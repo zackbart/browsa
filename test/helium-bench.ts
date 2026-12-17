@@ -15,7 +15,6 @@ test("same-host HTTP MCP with one persistent browser", async t => {
   const { session, view } = await initial.call("open");
   assert.ok(session && view);
   t.diagnostic(`First open ${(performance.now() - start).toFixed(1)} ms`);
-  await initial.close();
 
   const resume: number[] = [];
   const batch: number[] = [];
@@ -36,7 +35,6 @@ test("same-host HTTP MCP with one persistent browser", async t => {
     assert.equal(result.mode, "changes");
     assert.ok(result.view?.includes(`item${i} saved ${i}`));
     bytes.push(Buffer.byteLength(JSON.stringify(result)));
-    await client.close();
   }
   t.diagnostic(`New client and live view (n=30) ${summarize(resume)}`);
   t.diagnostic(`Fill, click and observe (n=30) ${summarize(batch)}`);

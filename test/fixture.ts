@@ -1,16 +1,16 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
-import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
-import { createServer } from "node:http";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { type TestContext } from "node:test";
-import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { z } from "zod";
 import { type Gate } from "../src/access.ts";
+import { BrowsePage } from "../src/browse.ts";
 import { Registry } from "../src/registry.ts";
 import { serve } from "../src/server.ts";
+import { heliumHost } from "./helium-site.ts";
+
+export const origin = "https://app.test";
+const outside = "https://outside.test/";
 
 const page = `<!doctype html>
 <title>Home</title>
@@ -131,38 +131,49 @@ const profileSummary = z.array(z.strictObject({
 }));
 
 export function ref(view: string, label: string) {
-  const match = view.split("\n").find(line => line.endsWith(label))?.match(/^\d+\.\d+/);
+  const match = view.split("\n").find(line => /^\d+\.\d+ /.test(line) && line.endsWith(label))?.match(/^\d+\.\d+/);
   assert.ok(match, `Missing ${label} in ${view}`);
   return match[0];
 }
 
-async function connect(url: URL, token: string) {
-  const client = new Client({ name: "browsa-test", version: "dev" });
-  await client.connect(new StreamableHTTPClientTransport(url, {
-    requestInit: { headers: { Authorization: `Bearer ${token}` } },
-  }));
+function connect(url: () => URL, token: string) {
+  let id = 0;
+  async function tool(name: string, args: Record<string, unknown>) {
+    const response = await fetch(url(), {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${token}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method: "tools/call", params: { name, arguments: args } }),
+    });
+    const body = await response.text();
+    if (!response.ok) throw new Error(`Error POSTing: ${response.status}`);
+    const message = JSON.parse(/^data: (.+)$/m.exec(body)?.[1] ?? body) as {
+      result: { isError?: boolean; content: { type: string; text?: string }[] };
+    };
+    const text = message.result.content[0]?.text;
+    assert.ok(text !== undefined, body);
+    return { failed: Boolean(message.result.isError), text };
+  }
   return {
-    close: () => client.close(),
     async profiles() {
-      const response = await client.callTool({ name: "profiles", arguments: {} });
-      const content = response.content[0];
-      assert.ok(content?.type === "text");
-      assert.equal(Boolean(response.isError), false, content.text);
-      return profileSummary.parse(JSON.parse(content.text));
+      const { failed, text } = await tool("profiles", {});
+      assert.equal(failed, false, text);
+      return profileSummary.parse(JSON.parse(text));
     },
     async call(name: string, args: Record<string, unknown> = {}, error = false) {
-      const response = await client.callTool({ name, arguments: args });
-      const content = response.content[0];
-      assert.ok(content?.type === "text");
-      assert.equal(Boolean(response.isError), error, content.text);
-      if (error && !content.text.startsWith("{")) return { error: content.text };
-      return result.parse(JSON.parse(content.text));
+      const { failed, text } = await tool(name, args);
+      assert.equal(failed, error, text);
+      if (error && !text.startsWith("{")) return { error: text };
+      return result.parse(JSON.parse(text));
     },
   };
 }
 
 export async function fixture(t: TestContext, idleMs?: number) {
   let hits = 0;
+  let scratch = "";
+  let flag = "0";
+  const loads = new Map<string, number>();
+  const pages: BrowsePage[] = [];
   let reservations = 0;
   const validTokens = new Set<string>();
   const hasValidCookie = (header: string | undefined) => {
@@ -170,15 +181,11 @@ export async function fixture(t: TestContext, idleMs?: number) {
     return Boolean(token && validTokens.has(token));
   };
   const filler = (prefix: string) => Array.from({ length: 150 }, (_, i) => `<li>${prefix} ${i + 1} with catalog details</li>`).join("");
-  const destination = createServer((_, response) => {
-    hits++;
-    response.end("Foreign page");
-  });
-  destination.listen(0, "127.0.0.1");
-  await once(destination, "listening");
-  const target = destination.address();
-  assert.ok(target && typeof target === "object");
-  const site = createServer((request, response) => {
+  const site = async (request: IncomingMessage, response: ServerResponse) => {
+    if (request.headers.host !== "app.test") {
+      hits++;
+      return response.end("Foreign page");
+    }
     const parsed = new URL(request.url ?? "/", "http://localhost");
     if (request.method === "POST" && parsed.pathname === "/login") {
       request.resume();
@@ -203,7 +210,10 @@ export async function fixture(t: TestContext, idleMs?: number) {
       });
       return;
     }
-    response.setHeader("Content-Type", "text/html");
+    response.setHeader("Content-Type", "text/html; charset=utf-8");
+    loads.set(parsed.pathname, (loads.get(parsed.pathname) ?? 0) + 1);
+    if (parsed.pathname === "/scratch") return response.end("<!doctype html>" + scratch);
+    if (parsed.pathname === "/flag") return response.end(flag);
     if (parsed.pathname === "/login") {
       const expired = parsed.searchParams.get("expired") === "1";
       return response.end(`<!doctype html><title>Sign in</title><main><h1>Member sign in</h1>${
@@ -221,13 +231,10 @@ export async function fixture(t: TestContext, idleMs?: number) {
     }
     if (request.method === "POST" && parsed.pathname === "/upload-echo") {
       const chunks: Buffer[] = [];
-      request.on("data", chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
-      request.once("end", () => {
-        const raw = Buffer.concat(chunks);
-        const sha256 = createHash("sha256").update(raw).digest("hex");
-        response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ size: raw.length, sha256 }));
-      });
-      return;
+      for await (const chunk of request) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      const raw = Buffer.concat(chunks);
+      const sha256 = createHash("sha256").update(raw).digest("hex");
+      return response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ size: raw.length, sha256 }));
     }
     if (parsed.pathname === "/big.bin") {
       return response.writeHead(200, {
@@ -277,10 +284,10 @@ export async function fixture(t: TestContext, idleMs?: number) {
       return response.end(`<!doctype html><title>Security check</title><main><h1>Checking access</h1><ul>${filler("Background listing")}</ul><div role="alert">Verify you are human before continuing.</div></main>`);
     }
     if (request.url === "/redirect") {
-      return response.writeHead(302, { location: `http://127.0.0.1:${target.port}/` }).end();
+      return response.writeHead(302, { location: `${outside}` }).end();
     }
     if (request.url === "/links") {
-      return response.end(`<a href="http://127.0.0.1:${target.port}/">Outside</a><a href="/next" target="_blank">Popup</a><a href="about:blank">Blank</a>`);
+      return response.end(`<a href="${outside}">Outside</a><a href="/next" target="_blank">Popup</a><a href="about:blank">Blank</a>`);
     }
     if (request.url === "/large") {
       return response.end(Array.from({ length: 1000 }, (_, i) => `<button>Item ${i}</button>`).join(""));
@@ -323,41 +330,32 @@ export async function fixture(t: TestContext, idleMs?: number) {
       </script>`);
     }
     response.end(request.url === "/next" ? "<!doctype html><title>Next page</title><h1>Arrived</h1>" : page);
-  });
-  site.listen(0, "127.0.0.1");
-  await once(site, "listening");
-  const address = site.address();
-  assert.ok(address && typeof address === "object");
-  const origin = `http://127.0.0.1:${address.port}`;
+  };
+  const host = await heliumHost(t, ["app.test"], (request, response) => void site(request, response));
   const a = randomBytes(32).toString("hex");
   const b = randomBytes(32).toString("hex");
-  const root = await mkdtemp(join(tmpdir(), "browsa-test-"));
   const gate: Gate = async req => {
     if (req.headers.authorization === "Bearer " + a) return "alpha@example.test";
     if (req.headers.authorization === "Bearer " + b) return "beta@example.test";
     return;
   };
-  let registry = new Registry(root, idleMs ?? 600000);
-  registry.attach("alpha", origin, true);
-  registry.attach("beta", origin, true);
+  const open = BrowsePage.open;
+  t.mock.method(BrowsePage, "open", async (...args: Parameters<typeof open>) => {
+    const page = await open.apply(BrowsePage, args);
+    pages.push(page);
+    return page;
+  });
+  let registry = new Registry(host.root, idleMs ?? 600000);
   for (const name of ["alpha", "beta"]) {
-    registry.db.prepare("INSERT INTO profiles VALUES (?, ?)").run(name, origin);
+    registry.create(name, origin);
     await registry.change({ name, action: "grant", identity: name + "@example.test" });
   }
   let server = await serve(registry, gate);
-  const clients = new Set<Awaited<ReturnType<typeof connect>>>();
   t.after(async () => {
-    await Promise.all([...clients].map(client => client.close()));
     await server.stop();
-    site.close();
-    destination.close();
-    await rm(root, { force: true, recursive: true, maxRetries: 3 });
+    await host.stop();
   });
-  async function client(token = a) {
-    const connected = await connect(server.url, token);
-    clients.add(connected);
-    return connected;
-  }
+  const client = async (token = a) => connect(() => server.url, token);
   return {
     get url() { return server.url; },
     get dashboard() { return server.dashboard; },
@@ -365,16 +363,21 @@ export async function fixture(t: TestContext, idleMs?: number) {
     stop: () => server.stop(),
     a, b,
     hits: () => hits,
+    loads: (path: string) => loads.get(path) ?? 0,
+    flag: (value: string) => { flag = value; },
+    async show(html: string) {
+      scratch = html;
+      const page = pages.at(-1);
+      assert.ok(page);
+      await page.navigate(origin + "/scratch");
+      return page;
+    },
     reservations: () => reservations,
     expireSessions: () => validTokens.clear(),
     client,
     async restart() {
-      await Promise.all([...clients].map(item => item.close()));
-      clients.clear();
       await server.stop();
-      registry = new Registry(root, idleMs ?? 600000);
-      registry.attach("alpha", origin, true);
-      registry.attach("beta", origin, true);
+      registry = new Registry(host.root, idleMs ?? 600000);
       server = await serve(registry, gate);
     },
   };
