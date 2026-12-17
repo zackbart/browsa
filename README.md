@@ -55,7 +55,7 @@ Answer each native dialog once with `dialog: "accept"` or `"dismiss"` and its re
 
 ## Secret fill
 
-On stor use `compose.bitwarden.yaml` with `compose.yaml`. Mount worker credentials only in the worker. `bitwarden-rules.json` grants {identity,profile,fields} within Agents. Optional `wwwAliases: [{item,origin}]` explicitly grants that UUID the matching HTTPS www host, including host-only items. Requires the original URI and excludes exact, prefix, regex and disabled matching. `secret:"list"` returns names and UUIDs on the current origin. Auto-unlock on start. Retry or sync every 5m, 30m offline limit. No WebAuthn.
+On stor use `compose.bitwarden.yaml` with `compose.yaml`. Mount worker credentials only in the worker. `bitwarden-rules.json` grants {identity,profile,fields} within Agents. `secret:"list"` lists all shared logins, `matchesSite` first. Fills require the saved origin, a per-item `wwwAliases: [{item,origin}]` grant, or google.com → accounts.google.com for default/base-domain URIs. Auto-unlock on start. Retry or sync every 5m, 30m offline limit. No WebAuthn.
 
 Legacy `compose.deadbolt.yaml` is stopped. Unlock manually on rollback.
 

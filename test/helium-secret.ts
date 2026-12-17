@@ -111,7 +111,7 @@ test("secret fill enforces field types, same-origin forms and TOCTOU safety thro
   const discover = (revision = page.revision, error = false) =>
     client.call("run", { session: page.session, revision, secret: "list" }, error);
   assert.equal((await discover(page.revision, true)).refused, true);
-  const logins = [{ name: "Example", item: "58242866-b37c-45eb-858d-493178341129" }];
+  const logins = [{ name: "Example", matchesSite: true, item: "58242866-b37c-45eb-858d-493178341129" }];
   resolve.list = async query => {
     assert.deepEqual(query, { identity: "alpha@example.test", profile: "alpha", origin });
     return logins;

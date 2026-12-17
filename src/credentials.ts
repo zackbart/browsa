@@ -23,7 +23,7 @@ const statusMessage = z.strictObject({
 
 const delivery = z.strictObject({
   id: z.uuid(),
-  logins: z.array(z.strictObject({ item: z.uuid(), name: z.string().max(160) })).max(50).optional(),
+  logins: z.array(z.strictObject({ item: z.uuid(), name: z.string().max(160), matchesSite: z.boolean() })).optional(),
   reason: z.enum(["rule_denied", "origin_denied", "field_denied", "vault_locked", "vault_failed", "invalid_rules"]).optional(),
   secret: z.strictObject({
     origin: httpsOrigin,
@@ -68,7 +68,7 @@ export async function credentialBridge(path = bridge) {
     socket.setEncoding("utf8");
     let line = "";
     socket.on("data", chunk => {
-      if (socket === worker || (line += chunk).length > 32768) return socket.destroy();
+      if (socket === worker || (line += chunk).length > 1024 * 1024) return socket.destroy();
       if (!line.endsWith("\n")) return;
       if (line === "watch\n" && !worker) {
         worker = socket;

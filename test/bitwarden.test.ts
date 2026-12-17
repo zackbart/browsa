@@ -90,9 +90,34 @@ esac
   await rm(join(root, "cold"));
   await put("time", "300000");
   await wait(() => bridge.vaultStatus() === "unlocked");
-  assert.deepEqual(await bridge.resolve.list!(query, signal), [{ item: item.id, name: "A" }]);
+  const listed = { item: item.id, name: "A", matchesSite: true };
+  const restricted = others.slice(-4).map(entry => ({ item: entry.id, name: "A", matchesSite: false }));
+  assert.deepEqual(await bridge.resolve.list!(query, signal), [listed, ...restricted]);
   assert.equal(await bridge.resolve.list!({ ...query, identity: "unknown" }, signal), undefined);
-  assert.deepEqual(await bridge.resolve.list!({ ...query, origin: "https://other.test" }, signal), []);
+  const otherSite = "https://other.test";
+  assert.deepEqual(await bridge.resolve.list!({ ...query, origin: otherSite }, signal), [
+    { ...listed, matchesSite: false }, ...restricted,
+  ]);
+  assert.equal(await bridge.resolve({ ...job, origin: otherSite }, signal), undefined);
+  const google = "https://accounts.google.com";
+  const saved = { ...item, login: { ...item.login, uris: [{ uri: "https://google.com/" }] } };
+  const rest = Array.from({ length: 250 }, () => ({
+    ...item, id: randomUUID(), name: "b".repeat(160), login: { uris: null },
+  }));
+  await put("items", JSON.stringify([...rest, saved]));
+  await put(item.id, JSON.stringify(saved));
+  assert.deepEqual(await bridge.resolve.list!({ ...query, origin: google }, signal), [
+    listed, ...rest.map(({ id, name }) => ({ item: id, name, matchesSite: false })),
+  ]);
+  assert.equal((await bridge.resolve({ ...job, origin: google }, signal))?.origin, google);
+  for (const site of ["https://docs.google.com", "https://accounts.google.com.invalid"]) {
+    assert.equal(await bridge.resolve({ ...job, origin: site }, signal), undefined);
+  }
+  for (const match of [1, 2, 3, 4, 5]) {
+    await put(item.id, JSON.stringify({ ...item, login: { ...item.login, uris: [{ uri: "https://google.com/", match }] } }));
+    assert.equal(await bridge.resolve({ ...job, origin: google }, signal), undefined);
+  }
+  await put(item.id, JSON.stringify(item));
   for (const other of others) assert.equal(await bridge.resolve({ ...job, item: other.id }, signal), undefined);
   for (const change of [{ profile: "other" }, { origin: "https://id.app.test" }, { field: "username" as const }]) {
     assert.equal(await bridge.resolve({ ...job, ...change }, signal), undefined);
@@ -109,9 +134,11 @@ esac
   await put("rules", JSON.stringify(rules));
   const hostOnly = { ...item, login: { ...item.login, uris: [{ uri: origin, match: 1 }] } };
   const different = { ...item, id: randomUUID() };
-  await put("items", JSON.stringify([item, different, ...others]));
+  await put("items", JSON.stringify([different, item, ...others]));
   await put(different.id, JSON.stringify(different));
-  assert.deepEqual(await bridge.resolve.list!({ ...query, origin: www }, signal), [{ item: item.id, name: "A" }]);
+  assert.deepEqual(await bridge.resolve.list!({ ...query, origin: www }, signal), [
+    listed, { ...listed, item: different.id, matchesSite: false }, ...restricted,
+  ]);
   assert.equal((await bridge.resolve(onWww, signal))?.origin, www);
   for (const change of [{ origin: "https://www.app.test.invalid" }, { profile: "second" },
     { item: different.id }, { field: "otp" as const }]) {

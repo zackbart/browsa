@@ -34,7 +34,7 @@ const login = z.object({
   archivedDate: z.null().optional(),
   reprompt: z.literal(0).nullish(),
   login: z.object({
-    uris: z.array(z.object({ uri: z.string(), match: z.number().nullish() })),
+    uris: z.array(z.object({ uri: z.string(), match: z.number().nullish() })).nullish(),
     username: z.string().nullish(),
     password: z.string().nullish(),
     totp: z.string().nullish(),
@@ -122,11 +122,12 @@ function sync() {
 }
 
 function matches(item: z.infer<typeof login>, origin: string, grants: z.infer<typeof grant>[]) {
-  return item.login.uris.some(({ uri, match }) => {
+  return (item.login.uris ?? []).some(({ uri, match }) => {
     if (match != null && match !== 0 && match !== 1) return false;
     const url = URL.parse(uri);
     if (url?.protocol !== "https:" || url.username || url.password) return false;
     if (url.origin === origin) return true;
+    if (url.origin === "https://google.com" && origin === "https://accounts.google.com" && match !== 1) return true;
     if (origin !== "https://www." + url.host) return false;
     return grants.some(rule => rule.wwwAliases?.some(alias => alias.item === item.id && alias.origin === url.origin));
   });
@@ -143,9 +144,9 @@ function answer(query: z.infer<typeof request>) {
     const items = z.array(z.unknown()).parse(JSON.parse(bw(["list", "items", "--collectionid", config.BW_COLLECTION_ID])));
     const logins = items.flatMap(raw => {
       const item = login.safeParse(raw);
-      if (!item.success || !matches(item.data, origin, allowed)) return [];
-      return [{ item: item.data.id, name: item.data.name.slice(0, 160) }];
-    }).slice(0, 50);
+      if (!item.success) return [];
+      return [{ item: item.data.id, name: item.data.name.slice(0, 160), matchesSite: matches(item.data, origin, allowed) }];
+    }).sort((a, b) => Number(b.matchesSite) - Number(a.matchesSite));
     return ready() ? { id, logins } : { id, reason: "vault_locked" };
   }
   const permitted = allowed.filter(rule => rule.fields.includes(query.field));
