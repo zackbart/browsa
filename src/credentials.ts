@@ -18,10 +18,12 @@ export type VaultState = z.infer<typeof vaultHeartbeat> | "offline";
 const statusMessage = z.strictObject({
   type: z.literal("status"),
   vault: vaultHeartbeat,
+  discovery: z.literal(true).optional(),
 });
 
 const delivery = z.strictObject({
   id: z.uuid(),
+  logins: z.array(z.strictObject({ item: z.uuid(), name: z.string().max(160) })).max(50).optional(),
   reason: z.enum(["rule_denied", "origin_denied", "field_denied", "vault_locked", "vault_failed", "invalid_rules"]).optional(),
   secret: z.strictObject({
     origin: httpsOrigin,
@@ -45,16 +47,20 @@ type ResolvedSecret = {
   origin: string;
   value: string;
 };
-export type ResolveSecret = (
+type LoginQuery = Omit<SecretRequest, "item" | "field">;
+export type ResolveSecret = ((
   request: SecretRequest,
   signal: AbortSignal,
   refused?: (reason: SecretRefusal) => void,
-) => Promise<ResolvedSecret | undefined>;
+) => Promise<ResolvedSecret | undefined>) & {
+  list?: (query: LoginQuery, signal: AbortSignal) => Promise<Delivery["logins"]>;
+};
 
 export async function credentialBridge(path = bridge) {
   await rm(path, { force: true }).catch(() => {});
   let worker: Socket | undefined;
   let reportedVault: z.infer<typeof vaultHeartbeat> | undefined;
+  let discovery = false;
   const pending = new Map<string, (result?: Delivery) => void>();
   const server = createServer(socket => {
     socket.on("error", () => socket.destroy());
@@ -70,6 +76,7 @@ export async function credentialBridge(path = bridge) {
         socket.once("close", () => {
           worker = undefined;
           reportedVault = undefined;
+          discovery = false;
           for (const finish of pending.values()) finish(undefined);
         });
         return;
@@ -78,6 +85,7 @@ export async function credentialBridge(path = bridge) {
         const parsed = bridgeMessage.parse(JSON.parse(line));
         if ("type" in parsed) {
           reportedVault = parsed.vault;
+          discovery = Boolean(parsed.discovery);
         } else {
           if (parsed.reason === "vault_locked") reportedVault = "locked";
           else if (parsed.secret) reportedVault = "unlocked";
@@ -91,7 +99,7 @@ export async function credentialBridge(path = bridge) {
   });
   server.listen(path);
   await once(server, "listening");
-  const request = (job: SecretRequest, signal: AbortSignal) => new Promise<Delivery | undefined>(done => {
+  const request = (job: SecretRequest | (LoginQuery & { list: true }), signal: AbortSignal) => new Promise<Delivery | undefined>(done => {
     if (!worker || worker.destroyed || signal.aborted) return done(undefined);
     const id = randomUUID();
     const cancel = () => finish(undefined);
@@ -125,6 +133,11 @@ export async function credentialBridge(path = bridge) {
       return;
     }
     return result.secret;
+  };
+  resolve.list = async (query, signal) => {
+    if (!discovery) return;
+    const result = await request({ ...query, list: true }, signal);
+    return result?.logins;
   };
   return {
     resolve,

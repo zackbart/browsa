@@ -431,6 +431,16 @@ export class BrowsePage {
 
   diagnostics() { return this.#relay.diagnostics(); }
 
+  async listLogins(owner: { identity: string; profile: string }, resolve: ResolveSecret, signal: AbortSignal) {
+    if (!resolve.list) return;
+    const tab = await this.#beforeInput(signal);
+    const url = allowedUrl(this.#url, this.#sites);
+    if (url?.protocol !== "https:") return;
+    const logins = await resolve.list({ ...owner, origin: url.origin }, signal);
+    signal.throwIfAborted();
+    if (tab === await this.#beforeInput(signal) && new URL(this.#url).origin === url.origin) return logins;
+  }
+
   async fillSecret(
     targetRef: string,
     input: SecretInput,

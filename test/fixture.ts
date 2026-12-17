@@ -112,6 +112,7 @@ const result = z.object({
   closed: z.boolean().optional(),
   loading: z.string().optional(),
   error: z.string().optional(),
+  logins: z.array(z.strictObject({ item: z.uuid(), name: z.string() })).optional(),
   downloads: z.array(z.object({ name: z.string(), size: z.number() })).optional(),
   file: z.object({
     name: z.string(),

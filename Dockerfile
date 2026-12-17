@@ -15,6 +15,20 @@ COPY scripts scripts
 COPY ui ui
 RUN pnpm run ui && pnpm prune --prod --ignore-scripts
 
+FROM tools AS cli
+ADD --checksum=sha256:c03ed7f6612a39e9850b53db9154358e301679a162b06f31acd428be3fa6bd88 https://github.com/bitwarden/clients/releases/download/cli-v2026.11.2/bw-oss-linux-2026.11.2.zip /tmp/bw.zip
+RUN python3 -m zipfile -e /tmp/bw.zip /tmp && chmod 755 /tmp/bw
+
+FROM ubuntu:noble@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18 AS bitwarden
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libatomic1 util-linux && rm -rf /var/lib/apt/lists/*
+COPY --from=tools /usr/local/bin/node /usr/local/bin/node
+COPY --from=cli /tmp/bw /usr/local/bin/bw
+WORKDIR /app
+COPY --from=build /app/node_modules node_modules
+COPY src/credentials.ts src/credentials.ts
+COPY scripts/bitwarden.ts scripts/bitwarden.sh scripts/
+CMD ["sh", "scripts/bitwarden.sh"]
+
 FROM ubuntu:noble@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates fonts-freefont-ttf fonts-ipafont-gothic \

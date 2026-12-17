@@ -1,0 +1,48 @@
+services:
+  browsa:
+    image: browsa-browsa:latest
+    user: pwuser
+    environment:
+      BROWSA_SECRET_SOCKET: /run/browsa/secret.sock
+    volumes:
+      - type: bind
+        source: ${BROWSA_STATE:?Set the absolute path of the private state directory}/data
+        target: /data
+        bind: { create_host_path: false }
+      - type: bind
+        source: ${BROWSA_STATE}/bridge-bitwarden
+        target: /run/browsa
+        bind: { create_host_path: false }
+  bitwarden:
+    build:
+      context: .
+      target: bitwarden
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETUID, SETGID]
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:mode=1777,size=128m
+    environment:
+      BW_SERVER: ${BW_SERVER:?Set the Vaultwarden HTTPS origin}
+      BW_ORGANIZATION_ID: ${BW_ORGANIZATION_ID:?Set the organization UUID}
+      BW_COLLECTION_ID: ${BW_COLLECTION_ID:?Set the Agents collection UUID}
+      BROWSA_SECRET_SOCKET: /run/browsa/secret.sock
+    volumes:
+      - type: bind
+        source: ${BROWSA_STATE}/bridge-bitwarden
+        target: /run/browsa
+        read_only: true
+        bind: { create_host_path: false }
+      - type: bind
+        source: ${BROWSA_STATE}/bitwarden-rules.json
+        target: /run/grants.json
+        read_only: true
+        bind: { create_host_path: false }
+      - type: bind
+        source: ${BW_WORKER_DIR:?Set the dedicated worker credentials directory}
+        target: /run/worker
+        read_only: true
+        bind: { create_host_path: false }

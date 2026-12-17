@@ -4,7 +4,7 @@ Persistent browsers for agents over MCP. Local checks only. No CI, releases, tag
 
 ## Drive the browser
 
-**The browser is the source of truth.** Run one persistent headed [Helium](https://github.com/imputnet/helium-linux) profile per account/workspace through [OpenCode Browse](https://github.com/anomalyco/browse). Agents own tabs, read snapshots with refs, drive real inputs, observe outcomes.
+**The browser is the source of truth.** Run one persistent headed [Helium](https://github.com/imputnet/helium-linux) profile per account/workspace through [OpenCode Browse](https://github.com/anomalyco/browse). Agents own tabs and act on snapshot refs.
 
 Page JavaScript only observes. Never set DOM values, script clicks, synthesize events or call POSTs/APIs directly. Pause for human verification in the dashboard. After an uncertain write, observe first. Never auto-replay.
 
@@ -20,8 +20,9 @@ Page JavaScript only observes. Never set DOM values, script clicks, synthesize e
 - [x] `screenshot`, `dialog` and document status: re-read after tab switches and late navigation. HTTP ≥400 never verifies `expect`.
 - [x] Slim image deployed. Grants, Access, T3 OAuth, Eve token verified; blind trials 12/12.
 - [x] Dashboard: WS CDP screencast & input (copy/cut/paste/undo, IME) on takeover including secret screens; agent mode hides secret previews. Contents pinned to 1280×720; clicks map 1:1.
-- [ ] **Next proof**: popup return, false empties.
-- [x] One engine: Playwright and the playground are gone. `check` drives Helium in Docker.
+- [x] Vaultwarden live on stor. Verified worker restart, Helium fill, outage recovery, scheduled removal and refusal by UUID. All seven profiles available via Steve.
+- [ ] **Next proof**: reconnect T3 on the Mini, check a full host restart during maintenance and rehearse rollback in isolation. Popup return and false empties remain open.
+- [x] `check` drives Helium in Docker.
 - [ ] Test OAuth revocation with a disposable client.
 
 ## Limitations
@@ -37,7 +38,7 @@ Page JavaScript only observes. Never set DOM values, script clicks, synthesize e
 
 ## Use it
 
-In the dashboard, **+** creates a profile (blank for any public HTTPS site, or list HTTPS origins). Start, grant, take over and hand back there.
+Dashboard **+** creates profiles. Leave sites blank for public HTTPS or list origins.
 
 | MCP tool | Behavior |
 | --- | --- |
@@ -50,16 +51,18 @@ In the dashboard, **+** creates a profile (blank for any public HTTPS site, or l
 
 `screenshot: true` returns the viewport as a JPEG MCP image (≤1 MiB, never stored) and keeps refs. Refused, before or after capture, if any frame shows a filled password/code field, disclosed code or recent secret, or if the page, tab or control changed.
 
-A native dialog pauses the page and returns `dialog: { type, message }`. Answer once with `dialog: "accept"` or `"dismiss"` and that `revision`. Never repeat the triggering action. Answer later ones separately.
+Answer each native dialog once with `dialog: "accept"` or `"dismiss"` and its revision. Never repeat the trigger.
 
 ## Secret fill
 
-Overlay `compose.deadbolt.yaml` on `compose.yaml`, with `BROWSA_STATE` as an absolute private directory. It runs a separate `agents`-only worker over a private Unix socket. Unlock it after each worker restart. Or run on the host: `node scripts/deadbolt.ts /private/rules.json --watch`.
+Use one overlay with `compose.yaml` and a private absolute `BROWSA_STATE`. Live on stor with `compose.bitwarden.yaml`. The previous Deadbolt worker is stopped with automatic restart disabled.
 
-Rules bind `identity`+`profile` to `vault: "agents"` (+ `tags`, PSL/alias URL match) or `item`+`origins`. Dry-run: `deadbolt.ts check`. UI/MCP flag locked vaults.
+Legacy `compose.deadbolt.yaml` requires manual unlock after restart. Rules bind `identity`+`profile` to `vault: "agents"` (+ `tags`, PSL/alias URL match) or `item`+`origins`. Dry-run: `deadbolt.ts check`.
+
+Set the Bitwarden overlay’s BW variables. Mount only `client-id`, `client-secret`, `master-password`. Grant view access to Agents. `bitwarden-rules.json`: array of {identity,profile,fields}. Each grant covers that collection. `secret:"list"` returns names and UUIDs for the current HTTPS origin. Choose one UUID to fill. CLI auto-unlocks and syncs every 5m. Transport outage limit 30m. No WebAuthn.
 
 ## Run
 
-Linux x86-64, Node 24.12+, pinned pnpm, Docker. `pnpm install --frozen-lockfile`, `pnpm run check`, `pnpm run bench`. `check` builds the image and runs each `test/helium-*.ts` in its own sandboxed container (`scripts/helium-test.sh`: `compose.yaml` security options, read-only sources, no data volume). `helium.ts` needs internet and runs on request.
+Linux x86-64, Node 24.12+, pnpm, Docker. `pnpm install --frozen-lockfile`, `pnpm run check`, `pnpm run bench`. `check` builds the image and runs each `test/helium-*.ts` in its own sandboxed container. `helium.ts` needs internet and runs on request.
 
 Configure Cloudflare Access apps for dashboard (7318) and MCP (7317) via `BROWSA_ACCESS` JSON (`team`, `owner`, `dashboard`, `mcp`). Set `BROWSA_TZ` (IANA). Idle limits: 10m agent, 30m human/challenge/handback.

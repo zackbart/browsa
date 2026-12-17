@@ -6,7 +6,7 @@
     "test/helium*.ts",
     "ui/app.ts"
   ],
-  "ignoreBinaries": ["deadbolt", "openssl"],
+  "ignoreBinaries": ["bw", "deadbolt", "openssl"],
   "project": [
     "src/**/*.ts",
     "scripts/**/*.ts",

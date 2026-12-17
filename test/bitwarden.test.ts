@@ -1,0 +1,111 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { credentialBridge } from "../src/credentials.ts";
+
+test("Bitwarden worker limits discovery and fills to active grants, origins and a recent sync", { timeout: 30000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), "bw-"));
+  const socket = join(root, "bridge");
+  const put = (path: string, data: string) => writeFile(join(root, path), data, { mode: 0o700 });
+  const bridge = await credentialBridge(socket);
+  const origin = "https://app.test";
+  const principal = { identity: "agent@example.test", profile: "pilot" };
+  const query = { ...principal, origin };
+  const org = randomUUID();
+  const collection = randomUUID();
+  const user = randomUUID();
+  const item = {
+    id: randomUUID(), type: 1, organizationId: org, collectionIds: [collection], name: "A",
+    login: { uris: [{ uri: origin + "/login" }], username: "dummy", password: "test-only-secret", totp: "seed" },
+  };
+  const others = [
+    { organizationId: null }, { organizationId: randomUUID() }, { collectionIds: [] }, { deletedDate: "today" },
+    { archivedDate: "today" }, { reprompt: 1 }, { type: 2 },
+    ...[2, 3, 4, 5].map(match => ({ login: { ...item.login, uris: [{ uri: origin, match }] } })),
+  ].map(change => ({ ...item, ...change, id: randomUUID() }));
+  await put("items", JSON.stringify([item, ...others]));
+  for (const entry of [item, ...others]) await put(entry.id, JSON.stringify(entry));
+  await put("rules", JSON.stringify([{ ...principal, fields: ["password", "otp"] }]));
+  await put("client-id", "user." + user);
+  await put("client-secret", "private-token");
+  await put("master-password", "master-canary");
+  await put("clock.mjs", `
+import { readFileSync } from "node:fs";
+const interval = globalThis.setInterval;
+let now = 0;
+performance.now = () => now;
+globalThis.setInterval = (fn, ms) => interval(() => {
+  const time = Number(readFileSync("time", "utf8"));
+  if (ms === 300000 && time > now) { now = time; fn(); }
+}, 25);
+`);
+  await put("time", "0");
+  await put("bw", `#!/bin/sh
+set -eu
+echo "$@" >> calls
+case "$1" in
+  config) test "$3" = "${origin}" ;;
+  status) echo '{"serverUrl":"${origin}","userId":"${user}","status":"unlocked"}' ;;
+  login) test "$BW_CLIENTSECRET" = private-token ;;
+  unlock) test "$(cat "$3")" = master-canary && echo session-canary ;;
+  sync)
+    test "$BW_SESSION" = session-canary
+    test -z "\${BW_CLIENTSECRET:-}"
+    if test -e failure; then cat failure >&2; exit 1; fi ;;
+  list) test "$4" = "${collection}" && cat items ;;
+  get) if test "$2" = totp; then echo 123456; else cat "$3"; fi ;;
+  *) exit 1 ;;
+esac
+`);
+  const worker = spawn(process.execPath, ["--import", "./clock.mjs", resolve("scripts/bitwarden.ts"), "rules", root], {
+    cwd: root,
+    env: { PATH: root + ":" + process.env.PATH, TMPDIR: root, BROWSA_SECRET_SOCKET: socket,
+      BW_SERVER: origin, BW_ORGANIZATION_ID: org, BW_COLLECTION_ID: collection },
+  });
+  let logs = "";
+  worker.stderr.on("data", data => { logs += data; });
+  worker.stdout.on("data", data => { logs += data; });
+  t.after(async () => {
+    if (worker.kill()) await once(worker, "exit");
+    bridge.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  const wait = async (ready: () => boolean) => {
+    for (let i = 0; i < 200 && !ready(); i++) await delay(25);
+    assert.ok(ready(), logs);
+  };
+  await wait(() => bridge.vaultStatus() === "unlocked");
+  const signal = AbortSignal.timeout(20000);
+  const job = { ...query, item: item.id, field: "password" as const };
+  assert.deepEqual(await bridge.resolve.list!(query, signal), [{ item: item.id, name: "A" }]);
+  assert.equal(await bridge.resolve.list!({ ...query, identity: "unknown" }, signal), undefined);
+  assert.deepEqual(await bridge.resolve.list!({ ...query, origin: "https://other.test" }, signal), []);
+  for (const other of others) assert.equal(await bridge.resolve({ ...job, item: other.id }, signal), undefined);
+  for (const change of [{ profile: "other" }, { origin: "https://id.app.test" }, { field: "username" as const }]) {
+    assert.equal(await bridge.resolve({ ...job, ...change }, signal), undefined);
+  }
+  const [password, code] = await Promise.all([bridge.resolve(job, signal), bridge.resolve({ ...job, field: "otp" }, signal)]);
+  assert.equal(password?.value, item.login.password);
+  assert.equal(code?.value, "123456");
+  await put("failure", "ECONNRESET private-token");
+  await put("time", "300000");
+  await wait(() => logs.includes("recent cache"));
+  assert.equal((await bridge.resolve(job, signal))?.value, item.login.password);
+  await put("time", "1800000");
+  await wait(() => bridge.vaultStatus() === "locked");
+  assert.equal(await bridge.resolve(job, signal), undefined);
+  await rm(join(root, "failure"));
+  await put("time", "2100000");
+  await wait(() => bridge.vaultStatus() === "unlocked");
+  await put("failure", "401 unauthorized");
+  await put("time", "2400000");
+  await wait(() => bridge.vaultStatus() === "locked");
+  assert.equal(await bridge.resolve(job, signal), undefined);
+  assert.doesNotMatch(logs + await readFile(join(root, "calls"), "utf8"), /canary|private-token|test-only-secret|123456/);
+});

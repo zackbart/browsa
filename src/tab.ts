@@ -79,7 +79,7 @@ export const runInput = z.strictObject({
   navigate: navigateTarget.optional(),
   tab: z.union([z.enum(["list", "close"]), z.int().positive(), z.strictObject({ open: urlOrPath })]).optional(),
   download: downloadCommand.optional(),
-  secret: secretInput.optional(),
+  secret: z.union([secretInput, z.literal("list")]).optional(),
   dialog: z.enum(["accept", "dismiss"]).optional(),
   screenshot: z.literal(true).optional(),
   diagnose: z.literal(true).optional(),
@@ -481,7 +481,7 @@ export class Tab {
         error: "Stale reference. Observe again.", refused: true as const, completed: 0,
       };
     }
-    if (secret && !this.#view.refs.has(secret.ref)) {
+    if (secret && secret !== "list" && !this.#view.refs.has(secret.ref)) {
       return {
         session: this.session, revision: this.#generation,
         error: "Stale reference. Observe again.", refused: true as const, completed: 0,
@@ -516,6 +516,14 @@ export class Tab {
           session: this.session, revision: this.#generation,
           error: "Secret fill unavailable (no_bridge).", refused: true as const, completed, ...diagnostics(),
         };
+      }
+      if (secret === "list") {
+        const result = { session: this.session, revision: this.#generation, completed };
+        const logins = await this.page.listLogins(secrets.owner, secrets.resolve, signal).catch(() => undefined);
+        if (!logins || revision !== this.#generation) {
+          return { ...result, error: "Login list unavailable. Check the worker and observe again.", refused: true as const };
+        }
+        return { ...result, logins };
       }
       const targetRef = this.#view.refs.get(secret.ref)!;
       try {
