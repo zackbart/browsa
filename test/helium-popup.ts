@@ -49,9 +49,7 @@ const pages: Record<string, string> = {
 };
 
 test("popups follow their opener and unfinished pages stay uncertain through Helium MCP", async t => {
-  const { registry, posts, call, click, run } = await heliumSite(t, hosts, pages);
-  registry.create("limited", "https://app.test", ["https://idp.test"]);
-  await registry.change({ action: "grant", name: "limited", identity });
+  const { posts, call, click, run } = await heliumSite(t, hosts, pages);
   async function timed<T>(label: string, work: () => Promise<T>) {
     const start = performance.now();
     const result = await work();
@@ -245,25 +243,28 @@ test("popups follow their opener and unfinished pages stay uncertain through Hel
     assert.deepEqual(posts.splice(0), ["/approve-spin"]);
     app = await run(await call("run", { session: spun.session }, "any"), { tab: { open: "https://app.test/" } });
   });
+});
 
-  await t.test("a popup outside a restricted profile is announced and never followed", async () => {
-    const limited = await call("open", { profile: "limited" });
-    const outside = await run(limited, { steps: [click(limited, "button Open outside")] });
-    assert.equal(outside.url, "https://app.test/");
-    assert.match(outside.notice ?? "", /[Pp]opup/);
-    const written = await run(outside, { steps: [click(outside, "button Write")] });
-    assert.match(written.view ?? "", /Written/);
-    for (let i = 0; i < 60 && !posts.length; i++) await delay(250);
-    assert.deepEqual(posts, ["/write"]);
+test("a popup outside a restricted profile is announced and never followed", async t => {
+  const { registry, posts, call, click, run } = await heliumSite(t, hosts, pages);
+  registry.create("limited", "https://app.test", ["https://idp.test"]);
+  await registry.change({ action: "grant", name: "limited", identity });
+  const limited = await call("open", { profile: "limited" });
+  const outside = await run(limited, { steps: [click(limited, "button Open outside")] });
+  assert.equal(outside.url, "https://app.test/");
+  assert.match(outside.notice ?? "", /[Pp]opup/);
+  const written = await run(outside, { steps: [click(outside, "button Write")] });
+  assert.match(written.view ?? "", /Written/);
+  for (let i = 0; i < 60 && !posts.length; i++) await delay(250);
+  assert.deepEqual(posts, ["/write"]);
 
-    let framed = written;
-    for (let i = 0; i < 60 && !framed.view?.includes("Continue with Google"); i++) {
-      await delay(250);
-      framed = await run(framed, {});
-    }
-    const clicking = run(framed, { steps: [click(framed, "button Continue with Google")] }, true);
-    await delay(300);
-    await registry.change({ action: "revoke", name: "limited", identity });
-    assert.match((await clicking).error ?? "", /Control changed|Unknown session/);
-  });
+  let framed = written;
+  for (let i = 0; i < 60 && !framed.view?.includes("Continue with Google"); i++) {
+    await delay(250);
+    framed = await run(framed, {});
+  }
+  const clicking = run(framed, { steps: [click(framed, "button Continue with Google")] }, true);
+  await delay(300);
+  await registry.change({ action: "revoke", name: "limited", identity });
+  assert.match((await clicking).error ?? "", /Control changed|Unknown session/);
 });

@@ -11,17 +11,17 @@ Page JavaScript only observes. Never set DOM values, script clicks, synthesize e
 ## Progress
 
 - [x] Helium via Browse/MCP: open and restricted profiles, agent tabs, real inputs, stale-ref guards, takeover/revocation aborts, grants across MCP and `/files/*`.
-- [x] Scoped Deadbolt `secret` fill on top-level refs: `agents` rules, origin/field/form checks, recent-secret redaction, `--watch` reconnects.
+- [x] Scoped `secret` fill on top-level refs: Agents grants, origin/field/form checks, recent-secret redaction, `--watch` reconnects.
 - [x] CDP close flushes cookies and localStorage. Session cookies restore after clean and crashed exits.
 - [x] Exclusive leases, live reattach, safe `profiles` metadata, 30m challenge/handback hold. Disk transfers (staged UUID uploads, metadata-only `download:{ref}`), cross-profile isolation.
-- [x] Popups: one your action opens becomes current. Its opener returns on close. Only observation retries (5s) during redirects. Popups stop the batch. Several or untrusted are announced.
+- [x] Popups: one your action opens becomes current. Its opener returns on close. Only observation retries (5s) during redirects. Popups stop the batch. Untrusted popup checks run in isolation.
 - [x] Readiness: bounded waits for blank shells, busy regions, loading/status text, empty tables and sparse empty states (provisional 5s; sidebars ignored). `loading` never proves absence. `maxChars` 1000–24000.
 - [x] Sign-in: embedded CAPTCHAs trigger handoff; Turnstile gets 8s to pass alone. Weak evidence is `uncertain`. `navigator.webdriver` unset and `BROWSA_TZ` on the public IP's zone, or Turnstile fails. Verified Regal sign-in and relaunch via the shared worker.
 - [x] `screenshot`, `dialog` and document status: re-read after tab switches and late navigation. HTTP ≥400 never verifies `expect`.
 - [x] Slim image deployed. Grants, Access, T3 OAuth, Eve token verified; blind trials 12/12.
 - [x] Dashboard: WS CDP screencast & input (copy/cut/paste/undo, IME) on takeover including secret screens; agent mode hides secret previews. Contents pinned to 1280×720; clicks map 1:1.
 - [x] Vaultwarden live on stor. Verified worker restart, Helium fill, outage recovery, scheduled removal and refusal by UUID. Seven profiles verified in T3 and Steve.
-- [ ] **Next proof**: verify rollback in isolation. Popup return and false empties remain open.
+- [ ] **Next proof**: verify rollback in isolation. Popup redirects, notices and false empties remain open.
 - [x] `check` drives Helium in Docker.
 - [ ] Test OAuth revocation with a disposable client.
 
