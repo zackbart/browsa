@@ -25,15 +25,12 @@ export class Registry {
   readonly profiles = new Map<string, Profile>();
   readonly root: string;
   readonly idleMs: number;
-  readonly demo: boolean;
   resolveSecret?: ResolveSecret;
   vaultStatus?: () => VaultState;
-  vnc?: string;
 
-  constructor(root: string, idleMs: number, demo = false) {
+  constructor(root: string, idleMs: number) {
     this.root = root;
     this.idleMs = idleMs;
-    this.demo = demo;
     this.db = new DatabaseSync(join(root, "browsa.sqlite"));
     this.db.exec(`
       PRAGMA journal_mode=WAL;
@@ -56,7 +53,6 @@ export class Registry {
   }
 
   attach(name: string, site: string, fixture = false) {
-    if (this.demo && site !== demoOrigin && !fixture) throw new Error("Demo only");
     const trusted = site ? this.db.prepare("SELECT origin FROM trusted WHERE name = ?").all(name).map(row => String(row.origin)) : [];
     const read = this.db.prepare("SELECT path, dropped FROM resume_paths WHERE name = ? AND identity = ?");
     const write = this.db.prepare(`
@@ -74,7 +70,6 @@ export class Registry {
   }
 
   create(name: string, site = "", trusted: string[] = []) {
-    if (this.demo && site !== demoOrigin) throw new Error("Demo only");
     if (!site && trusted.length) throw new Error("Trusted origins require a primary origin");
     this.db.exec("BEGIN");
     try {

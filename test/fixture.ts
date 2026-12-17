@@ -271,7 +271,7 @@ export async function fixture(t: TestContext, idleMs?: number) {
     if (parsed.pathname === "/embedded-login") {
       return response.end(`<!doctype html><title>Login</title><form onsubmit="return false">
         <label>Password<input type="password"></label><div id="turnstile_widget" hidden></div>
-        <button type="submit" onclick="this.disabled=true; this.setAttribute('aria-busy','true')">Log In</button></form>`);
+        <button type="submit" onclick="this.disabled=true; this.setAttribute('aria-busy','true')${parsed.searchParams.has("passes") ? "; setTimeout(() => { this.disabled=false; this.removeAttribute('aria-busy') }, 1500)" : ""}">Log In</button></form>`);
     }
     if (parsed.pathname === "/challenge") {
       return response.end(`<!doctype html><title>Security check</title><main><h1>Checking access</h1><ul>${filler("Background listing")}</ul><div role="alert">Verify you are human before continuing.</div></main>`);

@@ -11,7 +11,6 @@ const root = process.env.BROWSA_DATA ?? join(homedir(), ".local/share/browsa");
 const access = cloudflare(JSON.parse(process.env.BROWSA_ACCESS ?? "null"));
 await mkdir(root, { recursive: true, mode: 0o700 });
 const registry = new Registry(root, 600000);
-if (process.env.BROWSA_VNC_URL) registry.vnc = new URL(process.env.BROWSA_VNC_URL).href;
 const credentials = process.env.BROWSA_CONTAINER === "1" ? await credentialBridge(process.env.BROWSA_SECRET_SOCKET || undefined) : undefined;
 if (credentials) {
   registry.resolveSecret = credentials.resolve;

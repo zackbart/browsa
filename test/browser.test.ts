@@ -1169,6 +1169,18 @@ test("a blocked login gets a bounded handoff even with a collapsed Turnstile wid
   assert.doesNotMatch(next.notice ?? "", /verification/);
 });
 
+test("a Turnstile check that passes on its own is not handed off", async t => {
+  const f = await fixture(t);
+  const client = await f.client();
+  const login = await client.call("open", { path: "/embedded-login?passes" });
+  assert.ok(login.session && login.view);
+  const passed = await client.call("run", {
+    session: login.session, revision: login.revision, steps: [{ action: "click", ref: ref(login.view, "button Log In") }],
+  });
+  assert.equal(passed.outcome?.state, "signed_out");
+  assert.doesNotMatch(passed.notice ?? "", /verification/);
+});
+
 test("visible verification widgets exclude badges, hidden frames and incidental text", async t => {
   const browser = await chromium.launch({ headless: false, chromiumSandbox: true });
   t.after(() => browser.close());

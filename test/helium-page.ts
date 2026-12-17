@@ -35,6 +35,7 @@ const pages = {
     <button onclick="fetch('/other',{method:'POST'})">Other</button>`,
   "app.test/spin": `<title>Spin</title><h1>Spin</h1><style>@keyframes turn{to{transform:rotate(1turn)}}</style>
     <div style="width:40px;height:40px;background:#e00;animation:turn 1s linear infinite"></div>`,
+  "app.test/automation": `<title>Automation</title><h1 id="flag"></h1><script>flag.textContent="webdriver "+navigator.webdriver</script>`,
   "app.test/greeting": `<title>Greeting</title><script>alert('Welcome')</script><h1>Greeted</h1>`,
 };
 
@@ -54,6 +55,11 @@ test("screenshots, native dialogs and document status through Helium MCP", async
   let page = await call("open", { profile: "work", url: app + "/" });
   const go = async (path: string) => page = await run(page, { navigate: app + path });
   const shoot = (error = false) => run(page, { screenshot: true }, error);
+
+  await t.test("the debugging pipe does not mark the browser as automated", async () => {
+    await go("/automation");
+    assert.match(page.view ?? "", /webdriver false/);
+  });
 
   await t.test("a visual-only chart arrives as an MCP image without changing refs", async () => {
     await go("/chart");

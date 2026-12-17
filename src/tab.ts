@@ -25,6 +25,7 @@ export const maxChars = z.int().min(1000).max(24000)
 const LOADING_WAIT_MS = 2500;
 const PLACEHOLDER_MS = 5000;
 const CLICK_EFFECT_MS = 1200;
+const TURNSTILE_GRACE_MS = 8000;
 const OBSERVE_RETRY_MS = 5000;
 const RECENT_SECRET_MS = 10 * 60_000;
 const MAX_DIALOG_CHARS = 500;
@@ -172,6 +173,7 @@ export class Tab {
   #lastShape = "";
   #waitedFor: string | undefined;
   #settledEmpty: string | undefined;
+  #challengedAt: number | undefined;
 
   #onSecretFill = (secret: string, url: string) => {
     this.#secretArmed = true;
@@ -265,12 +267,22 @@ export class Tab {
     this.#clickedFrom = undefined;
     this.#waitedFor = undefined;
     this.#settledEmpty = undefined;
+    this.#challengedAt = undefined;
   }
 
   async #readiness(signal?: AbortSignal, afterInput = this.#clickedFrom !== undefined || this.#inChallenge): Promise<Readiness> {
     if (!this.trusted || this.page instanceof BrowsePage && this.page.paused) return;
     try {
-      return await (this.page instanceof BrowsePage ? this.page.readiness(afterInput, signal) : this.page.evaluate(pageReadiness, afterInput));
+      while (true) {
+        const readiness = await (this.page instanceof BrowsePage ? this.page.readiness(afterInput, signal) : this.page.evaluate(pageReadiness, afterInput));
+        if (!readiness || !("challenge" in readiness) || readiness.challenge !== "Turnstile") {
+          this.#challengedAt = undefined;
+          return readiness;
+        }
+        this.#challengedAt ??= Date.now();
+        if (Date.now() - this.#challengedAt >= TURNSTILE_GRACE_MS) return readiness;
+        await delay(250, undefined, signal ? { signal } : {});
+      }
     } catch {
       signal?.throwIfAborted();
       return;
