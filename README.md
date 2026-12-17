@@ -21,7 +21,7 @@ Page JavaScript only observes. Never set DOM values, script clicks, synthesize e
 - [x] Slim image deployed. Grants, Access, T3 OAuth, Eve token verified; blind trials 12/12.
 - [x] Dashboard: WS CDP screencast & input (copy/cut/paste/undo, IME) on takeover including secret screens; agent mode hides secret previews. Contents pinned to 1280×720; clicks map 1:1.
 - [x] Vaultwarden live on stor. Verified worker restart, Helium fill, outage recovery, scheduled removal and refusal by UUID. Seven profiles verified in T3 and Steve.
-- [ ] **Next proof**: verify rollback in isolation. Popup redirects, notices and false empties remain open.
+- [ ] **Next proof**: verify a Vaultwarden restore in isolation. Popup redirects, notices and false empties remain open.
 - [x] `check` drives Helium in Docker.
 - [ ] Test OAuth revocation with a disposable client.
 
@@ -56,8 +56,6 @@ Answer each native dialog once with `dialog: "accept"` or `"dismiss"` and its re
 ## Secret fill
 
 On stor use `compose.bitwarden.yaml` with `compose.yaml`. Mount worker credentials only in the worker. `bitwarden-rules.json` grants {identity,profile,fields} within Agents. `secret:"list"` lists all shared logins, `matchesSite` first. Fills require the saved origin, a per-item `wwwAliases: [{item,origin}]` grant, or google.com → accounts.google.com for default/base-domain URIs. Auto-unlock on start. Retry or sync every 5m, 30m offline limit. No WebAuthn.
-
-Legacy `compose.deadbolt.yaml` is stopped. Unlock manually on rollback.
 
 ## Run
 

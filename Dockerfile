@@ -48,7 +48,6 @@ COPY --from=build /app/dist dist
 COPY package.json .
 COPY src src
 COPY scripts/start.sh ./start.sh
-COPY scripts/deadbolt.ts scripts/deadbolt.ts
 ENV LANG=C.UTF-8 LC_ALL=C.UTF-8 BROWSA_DATA=/data BROWSA_CONTAINER=1
 USER pwuser
 CMD ["sh", "start.sh"]
