@@ -16,11 +16,11 @@ Page JavaScript only observes. Never set DOM values, script clicks, synthesize e
 - [x] Exclusive leases, live reattach, safe `profiles` metadata, 30m challenge/handback hold. Disk transfers (staged UUID uploads, metadata-only `download:{ref}`), cross-profile isolation.
 - [x] Popups: one your action opens becomes current. Its opener returns on close. Only observation retries (5s) during redirects. Popups stop the batch. Several or untrusted are announced.
 - [x] Readiness: bounded waits for blank shells, busy regions, loading/status text, empty tables and sparse empty states (provisional 5s; sidebars ignored). `loading` never proves absence. `maxChars` 1000–24000.
-- [x] Sign-in: embedded CAPTCHAs trigger handoff; Turnstile gets 8s to pass alone. Weak evidence is `uncertain`. `navigator.webdriver` unset and `BROWSA_TZ` on the public IP's zone, or Turnstile fails. Regal test login 3/3, no click.
+- [x] Sign-in: embedded CAPTCHAs trigger handoff; Turnstile gets 8s to pass alone. Weak evidence is `uncertain`. `navigator.webdriver` unset and `BROWSA_TZ` on the public IP's zone, or Turnstile fails. Real Regal sign-in on `stor`: no click, survives relaunch.
 - [x] `screenshot`, `dialog` and document status: re-read after tab switches and late navigation. HTTP ≥400 never verifies `expect`.
 - [x] Slim image deployed. Grants, Access, T3 OAuth, Eve token verified; blind trials 12/12.
 - [x] Dashboard: WS CDP screencast & input (copy/cut/paste/undo, IME) on takeover including secret screens; agent mode hides secret previews. Contents pinned to 1280×720; clicks map 1:1.
-- [ ] **Next proof**: real Regal sign-in, relaunch, popup return, false empties.
+- [ ] **Next proof**: popup return, false empties.
 - [ ] One engine: `check` drives Playwright Chromium, not Helium.
 - [ ] Test OAuth revocation with a disposable client.
 
