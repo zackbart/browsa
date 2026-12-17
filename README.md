@@ -16,12 +16,12 @@ Page JavaScript only observes. Never set DOM values, script clicks, synthesize e
 - [x] Exclusive leases, live reattach, safe `profiles` metadata, 30m challenge/handback hold. Disk transfers (staged UUID uploads, metadata-only `download:{ref}`), cross-profile isolation.
 - [x] Popups: one your action opens becomes current. Its opener returns on close. Only observation retries (5s) during redirects. Popups stop the batch. Several or untrusted are announced.
 - [x] Readiness: bounded waits for blank shells, busy regions, loading/status text, empty tables and sparse empty states (provisional 5s; sidebars ignored). `loading` never proves absence. `maxChars` 1000–24000.
-- [x] Sign-in: embedded CAPTCHAs trigger handoff; Turnstile gets 8s to pass alone. Weak evidence is `uncertain`. `navigator.webdriver` unset and `BROWSA_TZ` on the public IP's zone, or Turnstile fails. Real Regal sign-in on `stor`: no click, survives relaunch.
+- [x] Sign-in: embedded CAPTCHAs trigger handoff; Turnstile gets 8s to pass alone. Weak evidence is `uncertain`. `navigator.webdriver` unset and `BROWSA_TZ` on the public IP's zone, or Turnstile fails. Verified Regal sign-in and relaunch via the shared worker.
 - [x] `screenshot`, `dialog` and document status: re-read after tab switches and late navigation. HTTP ≥400 never verifies `expect`.
 - [x] Slim image deployed. Grants, Access, T3 OAuth, Eve token verified; blind trials 12/12.
 - [x] Dashboard: WS CDP screencast & input (copy/cut/paste/undo, IME) on takeover including secret screens; agent mode hides secret previews. Contents pinned to 1280×720; clicks map 1:1.
-- [x] Vaultwarden live on stor. Verified worker restart, Helium fill, outage recovery, scheduled removal and refusal by UUID. All seven profiles available via Steve.
-- [ ] **Next proof**: reconnect T3 on the Mini, check a full host restart during maintenance and rehearse rollback in isolation. Popup return and false empties remain open.
+- [x] Vaultwarden live on stor. Verified worker restart, Helium fill, outage recovery, scheduled removal and refusal by UUID. Seven profiles verified in T3 and Steve.
+- [ ] **Next proof**: verify rollback in isolation. Popup return and false empties remain open.
 - [x] `check` drives Helium in Docker.
 - [ ] Test OAuth revocation with a disposable client.
 
@@ -55,11 +55,9 @@ Answer each native dialog once with `dialog: "accept"` or `"dismiss"` and its re
 
 ## Secret fill
 
-Use one overlay with `compose.yaml` and a private absolute `BROWSA_STATE`. Live on stor with `compose.bitwarden.yaml`. The previous Deadbolt worker is stopped with automatic restart disabled.
+On stor use `compose.bitwarden.yaml` with `compose.yaml`. Mount worker credentials only in the worker. `bitwarden-rules.json` grants {identity,profile,fields} within Agents. Optional `wwwAliases: [{item,origin}]` explicitly grants that UUID the matching HTTPS www host, including host-only items. Requires the original URI and excludes exact, prefix, regex and disabled matching. `secret:"list"` returns names and UUIDs on the current origin. Auto-unlock on start. Retry or sync every 5m, 30m offline limit. No WebAuthn.
 
-Legacy `compose.deadbolt.yaml` requires manual unlock after restart. Rules bind `identity`+`profile` to `vault: "agents"` (+ `tags`, PSL/alias URL match) or `item`+`origins`. Dry-run: `deadbolt.ts check`.
-
-Set the Bitwarden overlay’s BW variables. Mount only `client-id`, `client-secret`, `master-password`. Grant view access to Agents. `bitwarden-rules.json`: array of {identity,profile,fields}. Each grant covers that collection. `secret:"list"` returns names and UUIDs for the current HTTPS origin. Choose one UUID to fill. CLI auto-unlocks and syncs every 5m. Transport outage limit 30m. No WebAuthn.
+Legacy `compose.deadbolt.yaml` is stopped. Unlock manually on rollback.
 
 ## Run
 

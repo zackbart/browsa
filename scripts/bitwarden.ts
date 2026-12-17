@@ -15,7 +15,10 @@ const config = z.object({
   BROWSA_SECRET_SOCKET: z.string().min(1),
 }).parse(process.env);
 const principal = z.object({ identity: z.string().min(1), profile: z.string().min(1) });
-const grant = principal.extend({ fields: z.array(secretField).min(1) }).strict();
+const grant = principal.extend({
+  fields: z.array(secretField).min(1),
+  wwwAliases: z.array(z.strictObject({ item: z.uuid(), origin: httpsOrigin })).optional(),
+}).strict();
 const job = principal.extend({ id: z.uuid(), origin: httpsOrigin });
 const request = z.union([
   job.extend({ list: z.literal(true) }).strict(),
@@ -118,11 +121,14 @@ function sync() {
   status();
 }
 
-function matches(item: z.infer<typeof login>, origin: string) {
+function matches(item: z.infer<typeof login>, origin: string, grants: z.infer<typeof grant>[]) {
   return item.login.uris.some(({ uri, match }) => {
     if (match != null && match !== 0 && match !== 1) return false;
     const url = URL.parse(uri);
-    return url?.protocol === "https:" && !url.username && !url.password && url.origin === origin;
+    if (url?.protocol !== "https:" || url.username || url.password) return false;
+    if (url.origin === origin) return true;
+    if (origin !== "https://www." + url.host) return false;
+    return grants.some(rule => rule.wwwAliases?.some(alias => alias.item === item.id && alias.origin === url.origin));
   });
 }
 
@@ -137,15 +143,16 @@ function answer(query: z.infer<typeof request>) {
     const items = z.array(z.unknown()).parse(JSON.parse(bw(["list", "items", "--collectionid", config.BW_COLLECTION_ID])));
     const logins = items.flatMap(raw => {
       const item = login.safeParse(raw);
-      if (!item.success || !matches(item.data, origin)) return [];
+      if (!item.success || !matches(item.data, origin, allowed)) return [];
       return [{ item: item.data.id, name: item.data.name.slice(0, 160) }];
     }).slice(0, 50);
     return ready() ? { id, logins } : { id, reason: "vault_locked" };
   }
-  if (!allowed.some(rule => rule.fields.includes(query.field))) return { id, reason: "field_denied" };
+  const permitted = allowed.filter(rule => rule.fields.includes(query.field));
+  if (!permitted.length) return { id, reason: "field_denied" };
   const item = login.safeParse(JSON.parse(bw(["get", "item", query.item])));
   if (!item.success || item.data.id !== query.item) return { id, reason: "rule_denied" };
-  if (!matches(item.data, origin)) return { id, reason: "origin_denied" };
+  if (!matches(item.data, origin, permitted)) return { id, reason: "origin_denied" };
   const data = item.data.login;
   const value = query.field === "otp"
     ? data.totp && bw(["get", "totp", query.item])
